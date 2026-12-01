@@ -2,6 +2,98 @@
 
 All notable changes to `pi-context-engine`. Versions are tag-driven: pushing `vX.Y.Z` triggers CI to publish with OIDC + provenance (see `docs/PUBLISHING.md`). Date format: YYYY-MM-DD.
 
+## 0.13.0 - 2026-12-01
+
+### Added
+
+- **Indexing runs on a worker thread, so the pi UI never blocks on it.**
+  `/context-index`, the session-start auto-index, the lazy first-search kick
+  and the watcher all run the whole pipeline (walk, chunking, embedding,
+  sqlite ingest, graph passes, PageRank) on `dist/indexer/worker.js`, with
+  progress and the result relayed back. Why: the local ONNX embedder blocks
+  its thread for an entire sub-batch and sqlite ingest is one transaction per
+  batch, so cooperative `setImmediate` yields could bound each stall but never
+  freed the loop. Measured with the real embedder on 300 files / 2,700 chunks:
+  in-process worst event-loop lag 199 ms with 73 % of the 20 ms sampler ticks
+  starved; on the worker 13 ms (timer granularity), zero stalls. The trigger
+  was a 10,939-file repo whose `/context-index` froze the TUI for hours. The
+  worker is
+  used when the package ships a compiled `dist/` that is not older than
+  `src/`; otherwise, or when the thread cannot start, indexing runs on the
+  pi thread as before and the session gets one warning (the `reindex` tool
+  reports it as a note). New `indexer.offload` (default `true`) and
+  `PCE_INDEX_WORKER=0` force the in-process path. Ending a session no longer
+  waits for a running build: the worker does not keep the process alive, and
+  the lock file's stale pid lets the next session take over.
+- **Live progress in the footer.** `/context-index` and the first background
+  build now replace one static toast with a status line per batch (`Embedding
+  240 chunks — batch 69/219, 3,450/10,939 files`, `Scanning batch …`,
+  `Deriving call edges…`), cleared when the run ends or fails. Why: a large
+  repo takes minutes, and silence after "Indexing…" reads as a frozen
+  session even when it is not. `reindex({ onLog })` additionally reports how
+  long each phase took.
+- **`indexer.embed_threads` and `PCE_EMBED_THREADS`**: cap the local
+  embedder's ONNX intra-op thread count. The default is 4 on machines with
+  8+ logical CPUs (2 or 1 below); `0` keeps the library default of every
+  physical core. Why: measured on a 16-core desktop, one 16-text sub-batch
+  cost 5.8 CPU-seconds at 16 threads versus 1.4 at 4, for 38 % more wall
+  time. A background index should not take the whole machine.
+
+### Fixed
+
+- **Re-indexing a large project no longer grows quadratically with its size.**
+  `FTSStore` deleted by `id` (once per ingested chunk) and by `file_path`
+  (once per batch), and FTS5 cannot index those columns, so every delete
+  scanned the whole table: 70 ms each at 50k rows, ~10 s per batch at 35k
+  chunks. A 10,000-file run with an instant embedder took 16 minutes, 95 %
+  of it with the event loop blocked and single stalls up to 22 s. Deletes now
+  go through a small `fts_ids` side table keyed by rowid (1–2 ms per delete
+  at 50k rows). Existing indexes are migrated in place on their first write,
+  one table scan, with no rebuild; the newest row wins over an older
+  duplicate. The manifest records the layout (`fts_layout`), so a session
+  still on the previous release writing the same index makes the next run
+  re-derive the map instead of leaving unreachable rows behind. If the
+  migration fails the store keeps the old, slow statements rather than
+  failing the run. `tests/fts-rowid.test.ts` pins the layout, the migration,
+  the mixed-version repair and a 20k-row timing guard.
+- **Vector ingest was quadratic as well.** `VectorStore` addressed the
+  sqlite-vec table with `rowid IN (SELECT …)`, and vec0 answers an
+  IN-subquery with a full scan of every stored vector, not rowid seeks.
+  Ingest ran one such delete per chunk: 14 ms per 175-chunk batch on an
+  empty index, 2,000 ms at 35k vectors (187 s of a 190 s store benchmark).
+  Deletes now go by rowid equality and by an inlined rowid list; the same
+  benchmark takes 1.6 s and stays flat. `tests/store-scaling.test.ts` pins
+  the replace semantics and the flat cost.
+- **An unchanged repo no longer re-reads every prose file on every run.** The
+  document-reference pass follows each file's text on disk, which is right
+  (an edit that was never re-indexed still heals) but cost 6–13 s per save
+  at 10k files. A file is now skipped only when its edges were derived from
+  exactly the content the manifest holds (new `refs` map in the manifest),
+  it was not re-indexed in this run, and no file appeared or disappeared.
+  Any of those changes re-derives it. `tests/doc-edges-incremental.test.ts`
+  covers each branch, including the never-re-indexed edit and a target that
+  appears later.
+- **End-of-run graph passes load only the files they need.** Both passes used
+  to read every file's chunks (with content) just to learn whether the file
+  is code or prose; one indexed scan (`fileLanguages()`) answers that now.
+  Reference edges are replaced in one transaction instead of one autocommit
+  DELETE per file.
+
+  Net effect on a 10,000-file / 35,200-chunk repo with an instant embedder,
+  in-process (`scripts/bench-event-loop-large.mts`): the first full run went
+  from 947 s (95 % of it with the event loop blocked, stalls up to 22 s) to
+  32 s; an incremental run over the unchanged repo from ~19 s plus an
+  unmeasured multi-second tail to 10.6 s with a worst stall of 0.8 s. What
+  remains is the directory walk and hashing every file, both yielding.
+
+### Changed
+
+- The `pce` CLI indexes on its own process's main thread (a dedicated
+  process gains nothing from a second thread).
+- Test suite runs with `PCE_INDEX_WORKER=0`; `tests/offload.test.ts` opts in
+  and builds `dist/` on demand so the shipped worker path is exercised
+  end to end (against an Ollama stub, no model download).
+
 ## 0.12.0 - 2026-11-24
 
 ### Added

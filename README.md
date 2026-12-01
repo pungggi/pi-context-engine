@@ -98,6 +98,37 @@ unchanged repo took 237 ms.
 
 ### Automatic indexing
 
+- **Never freezes the UI**: indexing runs on a worker thread. Walking,
+  chunking, embedding, sqlite writes and the graph passes all happen off pi's
+  main thread, so the TUI keeps typing and rendering while a build runs. The
+  footer shows live progress (`Embedding 240 chunks — batch 69/219,
+  3,450/10,939 files`) for `/context-index` and for a first background build.
+  Why: the local embedder blocks its thread for a whole sub-batch and a large
+  repo has hundreds of them. On the main thread that starved the UI for most
+  of the run (measured on a 10k-file repo: 95 % blocked, stalls up to 22 s);
+  on the worker the main thread's worst lag was the OS timer granularity.
+  Needs the package's compiled `dist/` (npm installs ship it). Without it, or
+  when the worker cannot start, indexing runs on the pi thread as before and
+  the session gets one warning. Set `indexer.offload: false` or
+  `PCE_INDEX_WORKER=0` to force the in-process path.
+- **Fast deletes at scale**: the FTS index keeps a small side table that maps
+  chunk ids and file paths to rowids, and the vector store addresses its rows
+  the same way. Why: neither FTS5 nor sqlite-vec can index an id or a path,
+  so every delete scanned the whole table and a re-index grew quadratically
+  with the number of chunks (70 ms per delete at 50k rows; vector ingest 14 ms
+  per batch on an empty index, 2,000 ms at 35k). Existing FTS indexes are
+  migrated in place on the first write, with no rebuild.
+- **Cheap incremental runs on big repos**: a run over an unchanged repo re-reads
+  no prose file for its document links. Why: deriving those links follows the
+  file on disk, and doing it for every file on every save was the largest
+  cost of a run at 10k files. A file is re-read only when its content, its
+  indexed chunks, or the set of files changed, so links still self-heal.
+- **Thread budget for the embedder**: `indexer.embed_threads` (default 4 on
+  machines with 8+ logical CPUs, 2 or 1 below) caps ONNX's intra-op threads.
+  Why: the library default uses every physical core, which cost 4× the CPU
+  for about 40 % less wall time on a 16-core desktop. Set `0` for the library
+  default when you want the fastest possible build and the machine to
+  yourself.
 - **Auto-index at session start**: ~2 s after a session opens, an incremental
   reindex runs in the background, so the index is warm before the agent needs
   it. You get a notification only when something changed.
@@ -346,6 +377,8 @@ indexer:
   auto_index: true        # incremental background reindex shortly after session start
   max_auto_files: 10000   # automatic full-project file budget; 0 disables the guard
   watch: true             # reindex on file changes while the session runs (debounced, incremental)
+  offload: true           # index on a worker thread so the UI never blocks; false = pi's own thread
+  embed_threads: 4        # ONNX intra-op threads for the local embedder; 0 = library default (all cores)
 memory:
   redact_pii: true
 dashboard:
@@ -360,6 +393,11 @@ Environment overrides:
 - **`PCE_OLLAMA_URL`**: point at a remote Ollama; wins over config.
 - **`PCE_EMBED_BACKEND`**: force `local` or `ollama` instead of auto-detect.
 - **`PCE_RECALL_DISPLAY_CAP`**: how many recall hits to show (default 7).
+- **`PCE_INDEX_WORKER`**: `0` disables the index worker thread; any other
+  value is used as the worker entry file (for smoke tests). Without the
+  variable the package's compiled `dist/indexer/worker.js` is used.
+- **`PCE_EMBED_THREADS`**: ONNX intra-op threads for the local embedder; wins
+  over `indexer.embed_threads`. `0` is the library default.
 
 **Reranking caveat**: `retrieval.rerank: local` is opt-in because it downloads
 an ~80 MB cross-encoder model on first use (into the same models dir as the

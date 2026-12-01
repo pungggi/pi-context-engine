@@ -80,10 +80,30 @@ export class LocalBackend {
 		this.graphStore.deleteEdgesFrom(nodeIds, edgeType);
 	}
 
+	/**
+	 * Replace every `edgeType` out-edge of `nodeIds` with `edges`, atomically.
+	 * For the per-run re-derivations (document references): one transaction
+	 * instead of one autocommit DELETE per file, which cost seconds per save
+	 * on a 10k-file index.
+	 */
+	replaceEdgesFrom(nodeIds: string[], edgeType: EdgeType, edges: GraphEdge[]): void {
+		this.graphStore.replaceEdgesFrom(nodeIds, edgeType, edges);
+	}
+
 	/** R7 + WP2: recompute file and symbol PageRank after indexing. */
 	recomputePriors(): void {
 		this.graphStore.computePageRank();
 		this.graphStore.computeSymbolPageRank();
+		this.pageRankCache = null;
+		this.symbolPageRankCache = null;
+	}
+
+	/**
+	 * Drop the cached PageRank tables without touching sqlite: for a run that
+	 * wrote through ANOTHER connection (the index worker) and already recomputed
+	 * them there. Never opens a lazily created store.
+	 */
+	invalidatePriors(): void {
 		this.pageRankCache = null;
 		this.symbolPageRankCache = null;
 	}
@@ -118,6 +138,20 @@ export class LocalBackend {
 	/** R5: chunks of one file in source order. */
 	chunksByFile(filePath: string, limit = 10): Chunk[] {
 		return this.vectorStore.byFile(filePath, limit);
+	}
+
+	/** Language of every indexed file (its chunks share one). One indexed scan. */
+	fileLanguages(): Map<string, string> {
+		return this.vectorStore.fileLanguages();
+	}
+
+	/**
+	 * Bring the FTS rowid map up to date before a run writes. `rebuild` is for
+	 * a manifest last written without the layout marker (see FTSStore).
+	 * Returns false when the store fell back to its legacy slow deletes.
+	 */
+	ensureFtsRowidIndex(rebuild = false): boolean {
+		return this.ftsStore.ensureRowidIndex(rebuild);
 	}
 
 	getChunksByIds(chunkIds: string[]): Chunk[] {

@@ -261,7 +261,7 @@ async function main(): Promise<void> {
 			out: (text) => process.stdout.write(text.endsWith("\n") ? text : `${text}\n`),
 			err: (text) => process.stderr.write(text.endsWith("\n") ? text : `${text}\n`),
 		},
-		(projectDir) => new ContextEngine({ projectDir, ephemeral: true }),
+		(projectDir) => new ContextEngine({ projectDir, ephemeral: true, offloadIndexing: false }),
 	);
 	// exitCode (not process.exit) so buffered stdout flushes before the
 	// process ends.

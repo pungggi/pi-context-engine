@@ -9,7 +9,7 @@ import type { Config } from "./config.js";
 import { loadConfigForProject, resolveOllamaUrl } from "./config.js";
 import { atomicWriteText, epochSeconds, humaniseRelativeTime, projectStorageDir, sha256Hex } from "./utils.js";
 import { LocalBackend } from "./storage/local-backend.js";
-import { Embedder, selectBackend } from "./indexer/embedder.js";
+import { Embedder, selectBackend, resolveEmbedThreads } from "./indexer/embedder.js";
 import { HybridRetriever } from "./retrieval/retriever.js";
 import { LocalReranker } from "./retrieval/reranker.js";
 import { assessQuery, type QueryAssessment } from "./retrieval/confidence.js";
@@ -20,7 +20,8 @@ import { SessionCapture } from "./memory/session-capture.js";
 import { drainOne, enqueueSessionRollup, enqueueTurn, type CompressionDeps } from "./memory/compressor.js";
 import { compress, expand, compressWithCounts, DEFAULT_LEVEL } from "./memory/grammar.js";
 import { cosine } from "./memory/extractive.js";
-import { AutomaticIndexFileLimitError, runIndexing, withPipelineLock } from "./indexer/pipeline.js";
+import { AutomaticIndexFileLimitError, runIndexing, withPipelineLock, type IndexResult } from "./indexer/pipeline.js";
+import { runIndexingOffloaded } from "./indexer/offload.js";
 import { acquireIndexLock, readIndexLockState } from "./indexer/index-lock.js";
 import { getModelPricing } from "./pricing.js";
 import type { Chunk } from "./types.js";
@@ -136,6 +137,12 @@ export interface EngineOptions {
 	 * on shutdown, so `pce ...` runs never pollute the project's session
 	 * history (session lists, recall candidates, dashboard). */
 	ephemeral?: boolean;
+	/**
+	 * Run indexing on the worker thread when the package ships a usable one
+	 * (the default; `indexer.offload` in config). The CLI turns it off: a
+	 * dedicated process gains nothing from a second thread.
+	 */
+	offloadIndexing?: boolean;
 }
 
 /** Issue #11 (upstream warmup): what /context-warmup resolved + cached. */
@@ -191,6 +198,9 @@ export class ContextEngine {
 	private vecBackfillStarted = false;
 	private autoIndexDone = false;
 	private readonly ephemeral: boolean;
+	private readonly offloadIndexingEnabled: boolean;
+	/** Set once the worker proved unusable in this session; see canOffloadIndexing. */
+	private offloadUnavailable: string | null = null;
 
 	constructor(options: EngineOptions) {
 		this.projectDir = fs.realpathSync(path.resolve(options.projectDir));
@@ -206,6 +216,7 @@ export class ContextEngine {
 		setPiiRedaction(this.config.memoryRedactPii);
 		this.sessionCapture = new SessionCapture(path.join(this.storageBase, "sessions"));
 		this.ephemeral = options.ephemeral ?? false;
+		this.offloadIndexingEnabled = options.offloadIndexing ?? true;
 		// Ephemeral engines have no session to record against; sessionId stays
 		// empty and every session-keyed write no-ops (active.get("") → null).
 		this.sessionId = this.ephemeral ? "" : this.sessionCapture.startSession(this.projectName);
@@ -226,6 +237,7 @@ export class ContextEngine {
 				model: this.config.embeddingModel,
 				ollamaModel: this.config.ollamaEmbedModel,
 				ollamaUrl: resolveOllamaUrl(this.config),
+				threads: resolveEmbedThreads(this.config.indexerEmbedThreads),
 			});
 			this.embedderInstance = new Embedder(impl);
 		}
@@ -481,15 +493,40 @@ export class ContextEngine {
 		return { deletedFiles, freedBytes, errors };
 	}
 
-	async reindex(options: { full?: boolean; targetPath?: string | null; automatic?: boolean; onProgress?: (msg: string) => void } = {}): Promise<{
+	/**
+	 * Whether a run may use the worker thread: enabled, not switched off in
+	 * config, no injected runtime (tests drive the pipeline directly), and the
+	 * worker has not already failed in this session.
+	 */
+	private canOffloadIndexing(): boolean {
+		return (
+			this.offloadIndexingEnabled &&
+			this.config.indexerOffload &&
+			!this.injectedRuntime &&
+			this.offloadUnavailable === null
+		);
+	}
+
+	async reindex(options: {
+		full?: boolean;
+		targetPath?: string | null;
+		automatic?: boolean;
+		onProgress?: (msg: string) => void;
+		/** The worker thread proved unusable; this and later runs index in-process. */
+		onFallback?: (reason: string) => void;
+		/** Diagnostic timing lines (one per phase); off by default. */
+		onLog?: (msg: string) => void;
+	} = {}): Promise<{
 		indexed: number;
 		chunks: number;
 		deleted: number;
 		skipped: number;
 		errors: string[];
 		skippedByOtherSession?: boolean;
+		/** True when the run executed on the index worker thread. */
+		offloaded?: boolean;
 	}> {
-		const result = await runIndexing(this.config, this.projectDir, {
+		const runOptions = {
 			full: options.full,
 			targetPath: options.targetPath ?? null,
 			maxAutoFiles:
@@ -497,9 +534,27 @@ export class ContextEngine {
 					? this.config.indexerMaxAutoFiles
 					: undefined,
 			automatic: options.automatic,
-			callbacks: { phase: options.onProgress },
-			runtime: this.injectedRuntime,
-		});
+			callbacks: { phase: options.onProgress, log: options.onLog },
+		};
+		// Production runs (no injected runtime) index on the worker thread, so
+		// chunking, embedding and sqlite ingest never block pi's UI. Tests and
+		// a package without a usable build take the calling thread.
+		let offloaded = false;
+		let result: IndexResult;
+		if (this.canOffloadIndexing()) {
+			const outcome = await runIndexingOffloaded(this.config, this.projectDir, runOptions, {
+				onFallback: (reason) => {
+					// Sticky for this engine: retrying a dead worker on every watcher
+					// kick would re-notify the same failure on every save.
+					this.offloadUnavailable = reason;
+					options.onFallback?.(reason);
+				},
+			});
+			result = outcome.result;
+			offloaded = outcome.mode === "worker";
+		} else {
+			result = await runIndexing(this.config, this.projectDir, { ...runOptions, runtime: this.injectedRuntime });
+		}
 		if (result.crossProcessSkipped) {
 			// Count and persist the skip so statusText can show how often another
 			// session's run won the lock (observability for multi-session setups).
@@ -514,18 +569,26 @@ export class ContextEngine {
 				skipped: 0,
 				errors: [],
 				skippedByOtherSession: true,
+				offloaded,
 			};
 		}
 		// R7: graph edges changed → refresh the PageRank prior and force the
 		// retriever to pick it up on the next query.
-		this.backend.recomputePriors();
 		this.retrieverInstance = null;
-		// Bound the -wal files after a write-heavy run. Passive checkpoints never
-		// block readers; journal_size_limit (openDatabase) caps what survives.
-		try {
-			this.backend.checkpointWals();
-		} catch {
-			// best-effort
+		if (offloaded) {
+			// The worker recomputed both priors and checkpointed through its own
+			// connections; this thread only drops what it cached. Never opens a
+			// lazily created store just to clear a cache that is already empty.
+			this.backendInstance?.invalidatePriors();
+		} else {
+			this.backend.recomputePriors();
+			// Bound the -wal files after a write-heavy run. Passive checkpoints never
+			// block readers; journal_size_limit (openDatabase) caps what survives.
+			try {
+				this.backend.checkpointWals();
+			} catch {
+				// best-effort
+			}
 		}
 		return {
 			indexed: result.indexedFiles.length,
@@ -533,6 +596,7 @@ export class ContextEngine {
 			deleted: result.deletedFiles.length,
 			skipped: result.skippedFiles.length,
 			errors: result.errors,
+			offloaded,
 		};
 	}
 
@@ -548,7 +612,7 @@ export class ContextEngine {
 	 * one-shot guard prevents. Transient rejections un-consume the one-shot;
 	 * a workspace-size refusal stays consumed because retrying cannot help.
 	 */
-	async autoIndexOnce(): Promise<{
+	async autoIndexOnce(options: { onProgress?: (msg: string) => void; onFallback?: (reason: string) => void } = {}): Promise<{
 		indexed: number;
 		chunks: number;
 		deleted: number;
@@ -559,7 +623,7 @@ export class ContextEngine {
 		if (!this.config.indexerAutoIndex || this.autoIndexDone) return null;
 		this.autoIndexDone = true;
 		try {
-			const result = await this.reindex({ automatic: true });
+			const result = await this.reindex({ automatic: true, onProgress: options.onProgress, onFallback: options.onFallback });
 			// A cross-process skip is NOT a completed run: another session was
 			// indexing, so this engine may still have files to pick up later.
 			// Un-consume the one-shot so a later search or watcher kick retries.

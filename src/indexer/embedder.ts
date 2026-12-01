@@ -39,6 +39,21 @@ export function transformersCacheDir(): string {
 }
 
 /**
+ * Effective intra-op thread count for the local ONNX embedder: the
+ * `PCE_EMBED_THREADS` env var wins over the configured value, mirroring
+ * `PCE_OLLAMA_URL`. Unparseable values are ignored rather than fatal — a typo
+ * in an env var must not take indexing down.
+ */
+export function resolveEmbedThreads(configured: number): number {
+	const raw = process.env.PCE_EMBED_THREADS?.trim();
+	if (raw) {
+		const n = Number(raw);
+		if (Number.isInteger(n) && n >= 0) return n;
+	}
+	return Number.isInteger(configured) && configured > 0 ? configured : 0;
+}
+
+/**
  * Texts per embed() call in LocalBackend. ONNX inference and tokenization run
  * on the main thread, so this bounds one synchronous block: 64 texts measured
  * at ~0.5-0.9 s per call (a visible TUI freeze, see
@@ -85,7 +100,15 @@ export class LocalBackend implements EmbeddingBackend {
 	dimension = 0;
 	private pipelinePromise: Promise<(inputs: string | string[]) => Promise<number[][]>> | null = null;
 
-	constructor(modelName: string = DEFAULT_LOCAL_MODEL, private readonly loadTransformers: TransformersLoader = defaultLoadTransformers) {
+	/**
+	 * `threads` caps ONNX's intra-op thread pool (`session_options.
+	 * intraOpNumThreads`); 0 leaves the library default (every physical core).
+	 */
+	constructor(
+		modelName: string = DEFAULT_LOCAL_MODEL,
+		private readonly loadTransformers: TransformersLoader = defaultLoadTransformers,
+		private readonly threads = 0,
+	) {
 		this.modelName = modelName;
 	}
 
@@ -108,6 +131,7 @@ export class LocalBackend implements EmbeddingBackend {
 				const extractor = await transformers.pipeline("feature-extraction", this.modelName, {
 					pooling: "mean",
 					normalize: true,
+					...(this.threads > 0 ? { session_options: { intraOpNumThreads: this.threads } } : {}),
 				} as Record<string, unknown>);
 				// R11: transformers.js truncates to the MODEL's max length — up to 8192
 				// tokens for long-context embedders, which OOMs a batch on CPU. Cap the
@@ -311,13 +335,15 @@ export async function selectBackend(opts: {
 	ollamaModel?: string;
 	ollamaUrl?: string;
 	prefer?: string;
+	/** Intra-op threads for the local backend (0 or omitted = library default). */
+	threads?: number;
 } = {}): Promise<EmbeddingBackend> {
 	const forced = (opts.prefer ?? process.env.PCE_EMBED_BACKEND ?? "").trim().toLowerCase();
 	if (forced && forced !== "local" && forced !== "ollama") {
 		throw new Error(`Unknown embedding backend '${forced}'. Expected "local" or "ollama".`);
 	}
 
-	const makeLocal = () => new LocalBackend(opts.model && opts.model !== "local" ? opts.model : DEFAULT_LOCAL_MODEL);
+	const makeLocal = () => new LocalBackend(opts.model && opts.model !== "local" ? opts.model : DEFAULT_LOCAL_MODEL, undefined, opts.threads ?? 0);
 	const makeOllama = () => new OllamaBackend(opts.ollamaModel ?? DEFAULT_OLLAMA_MODEL, opts.ollamaUrl ?? DEFAULT_OLLAMA_URL);
 
 	let backend: EmbeddingBackend;

@@ -44,6 +44,21 @@ export const DEFAULT_IGNORE: string[] = [
 ];
 
 /**
+ * Automatic intra-op thread count for the local ONNX embedder
+ * (`indexer.embed_threads` default). ONNX otherwise spans every physical core:
+ * measured on a 16C/32T desktop, one 16-text sub-batch cost 5.8 CPU-seconds at
+ * 16 threads against 1.4 at 4 — for only 38 % more wall time. An interactive
+ * session should not hand a background index the whole machine, so the default
+ * stays small; 0 in the config restores the library default.
+ */
+export function defaultEmbedThreads(): number {
+	const logical = typeof os.availableParallelism === "function" ? os.availableParallelism() : os.cpus().length;
+	if (logical >= 8) return 4;
+	if (logical >= 4) return 2;
+	return 1;
+}
+
+/**
  * Directory names that are ambiguous: equally plausible as junk at the project
  * root (`./storage`, `./logs`, `./tmp`) as they are as real source trees
  * nested below it (`src/storage/`, `app/logs/`). Matching them at any depth
@@ -102,6 +117,14 @@ export interface Config {
 	/** Maximum files for automatic full-project indexing. Zero disables the guard; manual runs always bypass it. */
 	indexerMaxAutoFiles: number;
 	/**
+	 * Run indexing in a worker thread so the pi UI never blocks on it (walk,
+	 * chunking, embedding, sqlite ingest, graph passes). Falls back to the
+	 * calling thread when no compiled worker is available (see indexer/offload.ts).
+	 */
+	indexerOffload: boolean;
+	/** Intra-op threads for the local ONNX embedder. 0 = library default (every physical core). */
+	indexerEmbedThreads: number;
+	/**
 	 * Watch the project tree while a session runs and reindex on changes
 	 * (debounced, incremental). Independent of `indexerAutoIndex`, which only
 	 * gates the session-start kick.
@@ -143,6 +166,8 @@ export function defaultConfig(): Config {
 		indexerContextHeaders: true,
 		indexerAutoIndex: true,
 		indexerMaxAutoFiles: 10_000,
+		indexerOffload: true,
+		indexerEmbedThreads: defaultEmbedThreads(),
 		indexerWatch: true,
 		indexerRedactSecrets: true,
 		memoryRedactPii: true,
@@ -180,6 +205,8 @@ const MAPPING: Record<string, keyof Config> = {
 	"indexer.context_headers": "indexerContextHeaders",
 	"indexer.auto_index": "indexerAutoIndex",
 	"indexer.max_auto_files": "indexerMaxAutoFiles",
+	"indexer.offload": "indexerOffload",
+	"indexer.embed_threads": "indexerEmbedThreads",
 	"indexer.watch": "indexerWatch",
 	"indexer.redact_secrets": "indexerRedactSecrets",
 	"memory.redact_pii": "memoryRedactPii",
@@ -229,6 +256,14 @@ function applyDict(config: Config, data: any): void {
 				throw new Error(`config ${dotted} must be a non-negative integer`);
 			}
 			config.indexerMaxAutoFiles = value;
+		} else if (attr === "indexerEmbedThreads") {
+			if (typeof value !== "number" || !Number.isInteger(value) || value < 0) {
+				throw new Error(`config ${dotted} must be a non-negative integer (0 = library default)`);
+			}
+			config.indexerEmbedThreads = value;
+		} else if (attr === "indexerOffload") {
+			if (typeof value !== "boolean") throw new Error(`config ${dotted} must be true or false`);
+			config.indexerOffload = value;
 		} else if (attr === "dashboardPort") {
 			if (typeof value !== "number" || !Number.isInteger(value) || value < 0 || value > 65535) {
 				throw new Error(`config ${dotted} must be an integer between 0 and 65535 (0 = pick a free port)`);

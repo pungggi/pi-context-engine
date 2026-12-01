@@ -13,13 +13,14 @@ import { Chunker, isAstLanguage, warmupLanguages } from "./chunker.js";
 import { chunkProse, extractDocLinkTargets, isProseLanguage, proseHasStructure } from "./prose-chunker.js";
 import { chunkSemanticProse } from "./semantic-chunker.js";
 import { applyContextHeaderToChunk, stripContextHeader } from "./context-header.js";
-import { Embedder, selectBackend } from "./embedder.js";
+import { Embedder, selectBackend, resolveEmbedThreads } from "./embedder.js";
 import { EmbeddingCache } from "./embedding-cache.js";
 import { Manifest, CURRENT_SCHEMA_VERSION } from "./manifest.js";
 import { loadIgnorePatterns, matchesAny } from "./ignorefile.js";
 import { isSecretFile, redactSecrets } from "./secrets.js";
 import { acquireIndexLock } from "./index-lock.js";
 import { LocalBackend } from "../storage/local-backend.js";
+import { FTS_ROWID_LAYOUT } from "../storage/fts-store.js";
 import type { Chunk, ChunkType, GraphEdge, GraphNode, NodeType } from "../types.js";
 import { resolveOllamaUrl, ROOT_ONLY_IGNORE } from "../config.js";
 
@@ -472,6 +473,14 @@ export async function withPipelineLock<T>(storageBase: string, work: () => T | P
 	return current;
 }
 
+/**
+ * Storage dir a run on `projectDirInput` writes to. Shared with the worker
+ * offload, which must serialize its runs on the same key as in-process ones.
+ */
+export function indexStorageBase(config: Config, projectDirInput: string): string {
+	return projectStorageDir(config.storagePath, fs.realpathSync(path.resolve(projectDirInput)));
+}
+
 export async function runIndexing(
 	config: Config,
 	projectDirInput: string,
@@ -493,7 +502,7 @@ export async function runIndexing(
 	} = {},
 ): Promise<IndexResult> {
 	const projectDir = fs.realpathSync(path.resolve(projectDirInput));
-	const storageBase = projectStorageDir(config.storagePath, projectDir);
+	const storageBase = indexStorageBase(config, projectDir);
 	fs.mkdirSync(storageBase, { recursive: true });
 
 	return withPipelineLock(storageBase, async () => {
@@ -523,6 +532,7 @@ async function runIndexingLocked(
 	let { full = false, targetPath = null } = options;
 	const { callbacks = {} } = options;
 	const { log, progress, phase } = callbacks;
+	const runStartedMs = Date.now();
 
 	// The caller only owns the backend it actually passed in; a null backend
 	// (resetIndex dropped its closed handle) means the pipeline built its own
@@ -544,6 +554,7 @@ async function runIndexingLocked(
 	const rootIgnoreSet = new Set(ROOT_ONLY_IGNORE);
 	const cceignorePatterns = loadIgnorePatterns(projectDir);
 	if (cceignorePatterns.length > 0) log?.(`  [.cceignore] ${cceignorePatterns.length} pattern(s) loaded`);
+	phase?.("Scanning project files…");
 
 	// PR #7 review fix: migrations below call manifest.clearEntries(), which
 	// also erases the file list pruneFilesNotIn() needs to detect files that
@@ -583,6 +594,12 @@ async function runIndexingLocked(
 	// Open stores only after the automatic guard has passed, so a refusal
 	// cannot leak SQLite handles on the session's long-lived process.
 	const backend = runtime?.backend ?? new LocalBackend(storageBase);
+
+	// FTS deletes go through the rowid map (FTSStore.ensureRowidIndex). A manifest
+	// last written without its marker may point at rows an older build inserted
+	// unmapped, so the map is re-derived once; from then on the marker records
+	// that table and map are maintained together.
+	if (backend.ensureFtsRowidIndex(manifest.ftsLayout !== FTS_ROWID_LAYOUT)) manifest.ftsLayout = FTS_ROWID_LAYOUT;
 
 	// Refuse unrecognized index formats outright (no compat reading): a
 	// manifest we can't recognize — pre-versioning, corrupt, or a future
@@ -707,6 +724,7 @@ async function runIndexingLocked(
 		));
 	}
 
+	log?.(`  [walk] ${fileList.length.toLocaleString()} file(s) in ${Date.now() - runStartedMs} ms`);
 	// Warm up every AST grammar we're about to need (async, once).
 	const languages = new Set<string>();
 	for (const file of fileList) {
@@ -738,6 +756,7 @@ async function runIndexingLocked(
 				model: config.embeddingModel,
 				ollamaModel: config.ollamaEmbedModel,
 				ollamaUrl: resolveOllamaUrl(config),
+				threads: resolveEmbedThreads(config.indexerEmbedThreads),
 			});
 			holders.embedder = new Embedder(backendImpl);
 		}
@@ -811,7 +830,6 @@ async function runIndexingLocked(
 
 		const currentRelPaths = new Set<string>();
 		const totalBatches = Math.max(1, Math.ceil(fileList.length / BATCH));
-		let announced = false;
 		let totalCacheHits = 0;
 		let totalCacheMisses = 0;
 		// The first successful batch checkpoints immediately; later writes are
@@ -1063,10 +1081,6 @@ async function runIndexingLocked(
 			return (async () => {
 				const { embedder: emb, cache: cch } = await ensureEmbedder();
 				manifest.embeddingDim = emb.dimension;
-				if (phase && !announced) {
-					phase(`Embedding ${b.batchChunks.length.toLocaleString()} chunks${totalBatches > 1 ? ` (batch ${Math.floor(batchIndex / BATCH) + 1}/${totalBatches})` : ""}…`);
-					announced = true;
-				}
 				return embedChunks(b.batchChunks, emb, cch);
 			})();
 		};
@@ -1079,6 +1093,15 @@ async function runIndexingLocked(
 		let carry: { prepared: PreparedBatch; embedPromise: Promise<{ hits: number; misses: number }> } | null = null;
 		for (let batchIndex = 0; batchIndex < fileList.length; batchIndex += BATCH) {
 			const prepared = await prepBatch(batchIndex);
+			// One status line per batch, embed or not: a run over mostly unchanged
+			// files would otherwise report nothing between start and finish.
+			const batchNumber = Math.floor(batchIndex / BATCH) + 1;
+			const done = Math.min(batchIndex + BATCH, fileList.length).toLocaleString();
+			phase?.(
+				prepared.batchChunks.length > 0
+					? `Embedding ${prepared.batchChunks.length.toLocaleString()} chunks — batch ${batchNumber}/${totalBatches}, ${done}/${fileList.length.toLocaleString()} files`
+					: `Scanning batch ${batchNumber}/${totalBatches} — ${done}/${fileList.length.toLocaleString()} files`,
+			);
 			if (carry) {
 				finishBatch(carry.prepared, await carry.embedPromise);
 				carry = null;
@@ -1095,8 +1118,15 @@ async function runIndexingLocked(
 			}
 		}
 		if (carry) finishBatch(carry.prepared, await carry.embedPromise);
+	const batchesDoneMs = Date.now();
+	log?.(`  [batches] ${result.indexedFiles.length.toLocaleString()} file(s), ${result.totalChunks.toLocaleString()} chunk(s) in ${batchesDoneMs - runStartedMs} ms`);
 
 		// ── R7: emit chunk→chunk calls edges ──────────────────────────────────
+		phase?.("Deriving call edges…");
+		// One indexed scan tells both end-of-run passes which files are code and
+		// which are prose, instead of loading every file's chunks to find out. On
+		// a 10k-file repo that read ~40 MB of chunk text per run, on every save.
+		const fileLanguages = backend.fileLanguages();
 		// Runs AFTER all batches so the symbol table is complete regardless of
 		// batch order. Cross-file only: intra-file structure is already covered
 		// by file/defines edges. Capped per chunk — a retrieval prior, not a
@@ -1115,6 +1145,7 @@ async function runIndexingLocked(
 			const changedThisRun = changedRelPaths;
 			for (const rel of Object.keys(manifest.fileEntries)) {
 				if (changedThisRun.has(rel)) continue;
+				if (!isAstLanguage(fileLanguages.get(rel) ?? "")) continue;
 				for (const stored of backend.chunksByFile(rel, 500)) {
 					if (stored.chunkType === "module") continue;
 					// Same gate as the run-only path above: prose sections are no
@@ -1153,11 +1184,13 @@ async function runIndexingLocked(
 			}
 			if (callsEdges.length > 0) {
 					backend.ingest([], [], callsEdges);
-					log?.(`  [graph] ${callsEdges.length} cross-file call edge(s)`);
+					log?.(`  [graph] ${callsEdges.length} cross-file call edge(s) in ${Date.now() - batchesDoneMs} ms`);
 				}
 		}
 
 		// ── WP3: markdown reference edges ────────────────────────────────────
+		const callsDoneMs = Date.now();
+		phase?.("Linking document references…");
 		// Runs AFTER all batches and over ALL indexed prose files, for the same
 		// order-independence reasons as the calls derivation above:
 		// - line attribution comes from a fence/frontmatter-aware scan of the
@@ -1171,7 +1204,32 @@ async function runIndexingLocked(
 		//   string inside code must not become an edge.
 		{
 			const refEdges: GraphEdge[] = [];
+			const refSources: string[] = [];
+			let derivedFiles = 0;
+			// The pass follows the file's text on DISK, not the indexed copy, so an
+			// edit that was never re-indexed still heals here. A file can only be
+			// skipped when three things hold at once: its edges were derived from
+			// exactly the content the manifest holds (refHash == manifest hash),
+			// it was not re-indexed in this run (re-chunking can change the chunk
+			// ids its edges hang off), and no file appeared or disappeared since (a
+			// link resolves against the file set). Anything else is re-derived.
+			// Without this every save re-read every prose file in the repo — the
+			// largest single cost of a run on a large workspace.
+			const previousPaths = new Set(preMigrationPaths);
+			const fileSetUnchanged =
+				!targetPath &&
+				[...currentRelPaths].every((rel) => previousPaths.has(rel)) &&
+				[...previousPaths].every((rel) => currentRelPaths.has(rel));
+			const upToDate = (rel: string): boolean =>
+				fileSetUnchanged &&
+				!changedRelPaths.has(rel) &&
+				manifest.refHash(rel) !== undefined &&
+				manifest.refHash(rel) === manifest.getHash(rel)?.slice(0, 16);
 			for (const rel of Object.keys(manifest.fileEntries)) {
+				// Same cheap gate as the calls pass: skip non-prose files before
+				// loading anything.
+				if (!isProseLanguage(fileLanguages.get(rel) ?? "")) continue;
+				if (upToDate(rel)) continue;
 				// Round 2: one file's chunks are bounded by MAX_FILE_BYTES, so a
 				// large limit is safe; the 500 cap silently truncated heading-less
 				// notes that pack to thousands of chunks, orphaning their links.
@@ -1195,13 +1253,17 @@ async function runIndexingLocked(
 				} catch {
 					continue; // unreadable now: keep the edges it already contributed
 				}
+				// `raw` is exactly what the batch path hashed for the manifest
+				// (redacted when redaction found something), so equality with the
+				// manifest hash later means "edges match the indexed content".
+				manifest.setRefHash(rel, sha256Hex(raw).slice(0, 16));
+				derivedFiles += 1;
 				// Round 2: replace, do not just add. Links removed from the source
 				// (edit reverted, target never reindexed) must not linger as stale
-				// rows once the raw file no longer contains them.
-				backend.dropEdgesFrom(
-					stored.map((c) => c.id),
-					"references",
-				);
+				// rows once the raw file no longer contains them. The drop happens
+				// in one transaction for all files below; an unreadable file keeps
+				// the edges it already contributed.
+				refSources.push(...stored.map((c) => c.id));
 				for (const link of extractDocLinkTargets(raw)) {
 					const resolved = resolveDocLink(link.target, rel, knownFiles);
 					if (resolved === null || resolved === rel) continue;
@@ -1229,10 +1291,10 @@ async function runIndexingLocked(
 					});
 				}
 			}
-			if (refEdges.length > 0) {
-				backend.ingest([], [], refEdges);
-				log?.(`  [graph] ${refEdges.length} doc reference edge(s)`);
-			}
+			backend.replaceEdgesFrom(refSources, "references", refEdges);
+			log?.(
+				`  [graph] ${refEdges.length} doc reference edge(s) from ${derivedFiles > 0 ? `${derivedFiles} file(s)` : "no file needed re-reading"} in ${Date.now() - callsDoneMs} ms`,
+			);
 		}
 
 		// ── Git history on full runs ──────────────────────────────────────────

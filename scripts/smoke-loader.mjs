@@ -364,8 +364,19 @@ if (problems.length === 0) {
 			if (typeof contextIndexSpec?.handler !== "function") {
 				problems.push("reset: /context-index command spec not captured");
 			} else {
-				await contextIndexSpec.handler(["--reset"], resetCtx);
-				const deletedNote = resetNotes.find((m) => m.includes("Index deleted:"));
+				// A debounced watcher kick or the lazy kick can still be finishing
+				// when we get here; the command then correctly refuses. Wait for idle
+				// instead of racing it — the scenario under test is a built, idle index.
+				let deletedNote;
+				for (let attempt = 0; attempt < 60 && !deletedNote; attempt++) {
+					await contextIndexSpec.handler(["--reset"], resetCtx);
+					deletedNote = resetNotes.find((m) => m.includes("Index deleted:"));
+					if (!deletedNote) {
+						const last = resetNotes.at(-1) ?? "";
+						if (!last.includes("indexing is in progress")) break;
+						await new Promise((r) => setTimeout(r, 500));
+					}
+				}
 				if (!deletedNote || !deletedNote.includes("freed")) {
 					problems.push(`reset: missing freed-bytes report — ${JSON.stringify(resetNotes)}`);
 				}

@@ -8,7 +8,9 @@
  * loop — tokenization, ONNX inference and tree-sitter parsing all run on the
  * main thread — tick lag spikes, which is exactly the TUI freeze a user sees.
  *
- * Run:  npx tsx scripts/bench-event-loop.mts [fileCount]
+ * Run:  npx tsx scripts/bench-event-loop.mts [fileCount] [--offload]
+ *        --offload: no injected runtime, so the engine indexes on the worker
+ *        thread exactly as the published package does.
  * Output: one JSON line { files, chunks, totalMs, maxLagMs, p95LagMs, stalls100ms }.
  */
 import fs from "node:fs";
@@ -19,7 +21,8 @@ import { defaultConfig } from "../src/config.ts";
 import { LocalBackend } from "../src/storage/local-backend.ts";
 import { Embedder, LocalBackend as OnnxBackend } from "../src/indexer/embedder.ts";
 
-const FILE_COUNT = Number(process.argv[2] ?? 200);
+const FILE_COUNT = Number(process.argv.slice(2).find((a) => /^\d+$/.test(a)) ?? 200);
+const OFFLOAD = process.argv.includes("--offload");
 
 function makeRepo(dir: string, n: number): void {
 	fs.mkdirSync(path.join(dir, "src"), { recursive: true });
@@ -56,7 +59,7 @@ async function main(): Promise<void> {
 	const onnx = new OnnxBackend();
 	await onnx.init();
 	const embedder = new Embedder(onnx);
-	const engine = new ContextEngine({
+	const engine = OFFLOAD ? new ContextEngine({ projectDir, config }) : new ContextEngine({
 		projectDir,
 		config,
 		runtime: { backend: new LocalBackend(storageRoot), embedder },
@@ -85,6 +88,7 @@ async function main(): Promise<void> {
 		JSON.stringify({
 			files: result.indexed,
 			chunks: result.chunks,
+		mode: OFFLOAD ? "worker" : "in-process",
 			errors: result.errors.length,
 			totalMs,
 			maxLagMs: maxLag,

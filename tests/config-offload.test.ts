@@ -1,10 +1,11 @@
 // Config surface of the off-thread indexing work (2026-12-01):
-// `indexer.offload`, `indexer.embed_threads`, and the thread cap actually
-// reaching the transformers.js pipeline options.
+// `indexer.offload`, `indexer.embed_threads`, the thread cap actually
+// reaching the transformers.js pipeline options, and where a project's
+// values come from (global, root file, .pi/context-engine.yaml).
 import { afterEach, describe, expect, it } from "vitest";
 import fs from "node:fs";
 import path from "node:path";
-import { defaultConfig, defaultEmbedThreads, loadConfig } from "../src/config.js";
+import { defaultConfig, defaultEmbedThreads, loadConfig, loadConfigForProject } from "../src/config.js";
 import { LocalBackend, resolveEmbedThreads, type TransformersLoader } from "../src/indexer/embedder.js";
 import { makeTempDir, rmrf } from "./helpers.js";
 
@@ -78,5 +79,51 @@ describe("config: indexer.offload / indexer.embed_threads", () => {
 		expect(resolveEmbedThreads(0)).toBe(0);
 		process.env.PCE_EMBED_THREADS = "1";
 		expect(resolveEmbedThreads(3)).toBe(1);
+	});
+});
+
+describe("config: where a project's values come from", () => {
+	function project(files: Record<string, string>): { dir: string; globalPath: string } {
+		const dir = makeTempDir("pce-cfg-layers-");
+		const globalPath = path.join(makeTempDir("pce-cfg-layers-global-"), "config.yaml");
+		dirs.push(dir, path.dirname(globalPath));
+		for (const [rel, content] of Object.entries(files)) {
+			const full = path.join(dir, rel);
+			fs.mkdirSync(path.dirname(full), { recursive: true });
+			fs.writeFileSync(full, content);
+		}
+		return { dir, globalPath };
+	}
+
+	it("reads no project file at all as plain defaults", () => {
+		const { dir, globalPath } = project({});
+		const config = loadConfigForProject(dir, globalPath);
+		expect(config).toEqual({ ...defaultConfig(), storagePath: config.storagePath });
+		expect(loadConfig(globalPath).indexerEmbedThreads).toBe(defaultEmbedThreads());
+	});
+
+	it("layers global, then the root file, then .pi/context-engine.yaml, per key", () => {
+		const { dir, globalPath } = project({
+			".context-engine.yaml": "indexer:\n  embed_threads: 2\n  offload: false\n",
+			".pi/context-engine.yaml": "indexer:\n  embed_threads: 12\n",
+		});
+		fs.writeFileSync(globalPath, "indexer:\n  embed_threads: 6\n  max_auto_files: 777\n");
+
+		const config = loadConfigForProject(dir, globalPath);
+		// .pi wins over the root file, the root file over global …
+		expect(config.indexerEmbedThreads).toBe(12);
+		// … while every other key keeps the value of the most specific file that set it.
+		expect(config.indexerOffload).toBe(false);
+		expect(config.indexerMaxAutoFiles).toBe(777);
+		expect(config.indexerAutoIndex).toBe(true);
+
+		// The root file alone still works, as before .pi/ existed.
+		fs.rmSync(path.join(dir, ".pi"), { recursive: true, force: true });
+		expect(loadConfigForProject(dir, globalPath).indexerEmbedThreads).toBe(2);
+	});
+
+	it("a broken .pi/context-engine.yaml fails loudly and names the file", () => {
+		const { dir } = project({ ".pi/context-engine.yaml": "indexer: [unclosed\n" });
+		expect(() => loadConfigForProject(dir)).toThrow(/failed to parse .*\.pi[\\/]context-engine\.yaml/);
 	});
 });

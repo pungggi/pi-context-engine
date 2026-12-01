@@ -343,8 +343,18 @@ forces a full reindex automatically.
 
 ## Configuration
 
-Zero config by default. Override in `~/.pi-context-engine/config.yaml` or a
-per-project `.context-engine.yaml`:
+Zero config by default. Values come from up to three files, each one
+overriding the previous per key:
+
+1. `~/.pi-context-engine/config.yaml` (global),
+2. `.context-engine.yaml` in the project root (the name upstream uses, so it
+   can be committed and shared),
+3. `.pi/context-engine.yaml` in the project (pi's project-local directory).
+   Use this one for machine-specific values such as `embed_threads` or a
+   storage path: it stays out of the shared repo file and out of git wherever
+   `.pi/` is ignored.
+
+The keys:
 
 ```yaml
 retrieval:

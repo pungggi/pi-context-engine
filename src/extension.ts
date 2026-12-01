@@ -73,6 +73,12 @@ export default function contextEngineExtension(pi: ExtensionAPI) {
 	 *  once-per-window build-failure report (set in session_start, like
 	 *  watcherNotify below; undefined when the host has no ui). */
 	let uiNotify: ((msg: string, level: "info" | "warning") => void) | undefined;
+	/** Footer status channel for long indexing runs (set in session_start like
+	 *  uiNotify; undefined when the host has no ui). */
+	let uiStatus: ((key: string, text: string | undefined) => void) | undefined;
+	const INDEX_STATUS_KEY = "context-index";
+	/** Show (or clear) the indexing line in pi's footer; a no-op without a UI. */
+	const indexStatus = (text: string | undefined): void => uiStatus?.(INDEX_STATUS_KEY, text);
 
 	/** Compaction recovery (see bootstrap-reinject.ts for the why): re-inject
 	 *  the session bootstrap after a compaction removed it. Regenerates the
@@ -134,7 +140,12 @@ export default function contextEngineExtension(pi: ExtensionAPI) {
 		}
 		indexInFlight = true;
 		void eng
-			.reindex({ automatic: true })
+			.reindex({
+				automatic: true,
+				// The worker thread proved unusable in this session: every later run
+				// indexes on pi's own thread, which the user should know about once.
+				onFallback: (reason) => notify?.(`Context index: ${reason}`, "warning"),
+			})
 			.then((result) => {
 				// Per-file chunking/read failures RESOLVE in result.errors — mirroring
 				// kickBackgroundIndex, surface them or affected files go stale silently.
@@ -239,9 +250,17 @@ export default function contextEngineExtension(pi: ExtensionAPI) {
 		// session. Warm incremental runs are NOT announced: they finish in a few
 		// hundred ms and a toast on every session start would be noise.
 		const announcedStart = eng.chunkCount() === 0 && notify !== undefined;
-		if (announcedStart) notify?.(`Context index: building the first index for ${eng.projectName}…`, "info");
+		if (announcedStart) {
+			notify?.(`Context index: building the first index for ${eng.projectName}…`, "info");
+			indexStatus(`Building the index for ${eng.projectName}…`);
+		}
 		void eng
-			.autoIndexOnce()
+			.autoIndexOnce({
+				// Progress goes to the footer, not to toasts: one line per batch that
+				// replaces the previous one.
+				onProgress: announcedStart ? (msg) => indexStatus(msg) : undefined,
+				onFallback: (reason) => notify?.(`Context index: ${reason}`, "warning"),
+			})
 			.then((result) => {
 				if (!result || !notify || engine !== eng) return; // session moved on
 				if (result.skippedByOtherSession) {
@@ -280,6 +299,9 @@ export default function contextEngineExtension(pi: ExtensionAPI) {
 			})
 			.finally(() => {
 				indexInFlight = false;
+				// Only a run that showed a status clears it: a quiet background run must
+				// not wipe the line of a manual /context-index still in flight.
+				if (announcedStart) indexStatus(undefined);
 				drainWatcherKick(); // a watcher change may have landed mid-run
 			});
 	};
@@ -542,6 +564,7 @@ export default function contextEngineExtension(pi: ExtensionAPI) {
 		}),
 		async execute(_toolCallId, params, _signal, onUpdate, ctx) {
 			const eng = getEngine(ctx.cwd);
+			const notes: string[] = [];
 			onUpdate?.({
 				content: [{ type: "text" as const, text: "Indexing…" }],
 				details: {},
@@ -550,11 +573,15 @@ export default function contextEngineExtension(pi: ExtensionAPI) {
 				full: params.full,
 				targetPath: params.path ?? null,
 				onProgress: (msg) => onUpdate?.({ content: [{ type: "text" as const, text: msg }], details: {} }),
+				onFallback: (reason) => {
+					notes.push(`indexed on pi's own thread — ${reason}`);
+				},
 			});
 			const lines = [
 				"✓ Re-index complete",
 				`  Indexed: ${result.indexed} file(s), ${result.chunks} chunk(s)`,
 			];
+			for (const note of notes) lines.push(`  Note: ${note}`);
 			if (result.deleted > 0) lines.push(`  Pruned stale: ${result.deleted}`);
 			if (result.skipped > 0) lines.push(`  Skipped: ${result.skipped}`);
 			if (result.errors.length > 0) {
@@ -610,7 +637,19 @@ export default function contextEngineExtension(pi: ExtensionAPI) {
 			}
 			const full = args.includes("--full");
 			ctx.ui.notify(full ? "Re-indexing everything…" : "Indexing (incremental)…", "info");
-			const result = await eng.reindex({ full });
+			// Live progress in the footer. A large repo takes minutes, and one
+			// toast followed by silence reads as a frozen session.
+			indexStatus("Scanning project files…");
+			let result: Awaited<ReturnType<typeof eng.reindex>>;
+			try {
+				result = await eng.reindex({
+					full,
+					onProgress: (msg) => indexStatus(msg),
+					onFallback: (reason) => ctx.ui.notify(`Context index: ${reason}`, "warning"),
+				});
+			} finally {
+				indexStatus(undefined);
+			}
 			if (result.skippedByOtherSession) {
 				// Cross-process index lock busy (waited 10s): the other session's
 				// incremental run covers the same files — report instead of stacking
@@ -811,6 +850,7 @@ export default function contextEngineExtension(pi: ExtensionAPI) {
 		bootstrapReinjector.reset();
 		watcherNotify = ctx.hasUI ? (msg, level) => ctx.ui.notify(msg, level) : undefined;
 		uiNotify = watcherNotify;
+		uiStatus = ctx.hasUI && typeof ctx.ui.setStatus === "function" ? (key, text) => ctx.ui.setStatus(key, text) : undefined;
 		// (Re)arm the file watcher for this session: fresh notify channel, and
 		// config may have changed since the last session. No-op when
 		// `indexer.watch` is off.
@@ -929,6 +969,7 @@ export default function contextEngineExtension(pi: ExtensionAPI) {
 		stopWatcher();
 		watcherNotify = undefined;
 		uiNotify = undefined;
+		uiStatus = undefined;
 		automaticIndexBlock = null;
 		if (dashboard) {
 			const d = dashboard;

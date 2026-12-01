@@ -401,6 +401,29 @@ export class GraphStore {
 		}
 	}
 
+	/**
+	 * Drop every `edgeType` out-edge of `nodeIds` and insert `edges` in ONE
+	 * transaction. Same end state as deleteEdgesFrom followed by ingest, but a
+	 * per-file loop over a 10k-file index paid one autocommit (WAL frames +
+	 * commit) per file; here it is one commit for the whole pass.
+	 */
+	replaceEdgesFrom(nodeIds: string[], edgeType: EdgeType, edges: GraphEdge[]): void {
+		if (nodeIds.length === 0 && edges.length === 0) return;
+		const run = immediateTransaction(this.db, (groups: string[][]) => {
+			for (const batch of groups) {
+				const ph = batch.map(() => "?").join(",");
+				this.db.prepare(`DELETE FROM edges WHERE edge_type = ? AND source_id IN (${ph})`).run(edgeType, ...batch);
+			}
+			const ins = this.db.prepare(
+				"INSERT OR REPLACE INTO edges (source_id, target_id, edge_type, properties) VALUES (?, ?, ?, ?)",
+			);
+			for (const e of edges) {
+				ins.run(e.sourceId, e.targetId, e.edgeType, JSON.stringify(e.properties));
+			}
+		});
+		run([...batchedParams(nodeIds)]);
+	}
+
 	clear(): void {
 		this.db.exec("DELETE FROM edges");
 		this.db.exec("DELETE FROM nodes");

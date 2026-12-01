@@ -6,8 +6,13 @@
  *
  * IMPORTANT (better-sqlite3 quirk): JS numbers bind as REAL, and sqlite-vec's
  * vec0 rejects non-INTEGER rowids. All vec0 rowid access therefore uses
- * INSERT...SELECT / IN-subquery forms (rowid never crosses the bind boundary),
- * mirroring the upstream batch-delete shape.
+ * INSERT...SELECT / scalar-subquery forms (rowid never crosses the bind
+ * boundary), mirroring the upstream batch-delete shape.
+ *
+ * And never `rowid IN (SELECT …)` against chunks_vec: vec0 does not turn an
+ * IN-subquery into rowid seeks, it scans every stored vector and tests each
+ * one. Per-chunk that made ingest quadratic (14 ms per batch at the start of
+ * an index, 2,000 ms at 35k vectors; 187 s of a 190 s benchmark).
  */
 import fs from "node:fs";
 import path from "node:path";
@@ -198,17 +203,18 @@ export class VectorStore {
 				language = excluded.language,
 				modified_ts = excluded.modified_ts
 		`);
-		const delVec = this.db.prepare(
-			"DELETE FROM chunks_vec WHERE rowid IN (SELECT rowid FROM chunks WHERE id = ?)",
-		);
+		const delVec = this.db.prepare("DELETE FROM chunks_vec WHERE rowid = (SELECT rowid FROM chunks WHERE id = ?)");
 		const insVec = this.db.prepare(
 			"INSERT INTO chunks_vec(rowid, embedding) SELECT rowid, ? FROM chunks WHERE id = ?",
 		);
 
 		const run = immediateTransaction(this.db, (items: Chunk[]) => {
 			for (const chunk of items) {
-				upsert.run(...this.chunkToRow(chunk));
+				// The scalar-subquery delete is a rowid seek on vec0. It must run
+				// BEFORE the upsert: a re-ingested id keeps its rowid (ON CONFLICT DO
+				// UPDATE), and two vectors under one rowid is an error.
 				delVec.run(chunk.id);
+				upsert.run(...this.chunkToRow(chunk));
 				insVec.run(serializeVec(chunk.embedding!), chunk.id);
 			}
 		});
@@ -254,30 +260,37 @@ export class VectorStore {
 		this.deleteByFiles([filePath]);
 	}
 
-	deleteByFiles(filePaths: string[]): void {
-		if (filePaths.length === 0) return;
-		const placeholders = filePaths.map(() => "?").join(",");
-		// Only prepare the vec statement when the table exists: on a virgin
-		// index there is no chunks_vec yet and prepare() would throw.
-		const delVec = this.vecTableExists()
-			? this.db.prepare(
-					`DELETE FROM chunks_vec WHERE rowid IN (SELECT rowid FROM chunks WHERE file_path IN (${placeholders}))`,
-				)
-			: null;
-		const delComp = this.db.prepare(
-			`DELETE FROM chunk_compressions WHERE chunk_id IN (SELECT id FROM chunks WHERE file_path IN (${placeholders}))`,
-		);
-		const delChunks = this.db.prepare(`DELETE FROM chunks WHERE file_path IN (${placeholders})`);
-		const run = immediateTransaction(this.db, (batches: string[][]) => {
-			for (const batch of batches) {
-				delVec?.run(...batch);
-				delComp.run(...batch);
-				delChunks.run(...batch);
+deleteByFiles(filePaths: string[]): void {
+	if (filePaths.length === 0) return;
+	const placeholders = filePaths.map(() => "?").join(",");
+	// Only touch the vec table when it exists: on a virgin index there is no
+	// chunks_vec yet and prepare() would throw.
+	const hasVec = this.vecTableExists();
+	const rowidsOf = this.db.prepare(`SELECT rowid FROM chunks WHERE file_path IN (${placeholders})`);
+	const delComp = this.db.prepare(
+		`DELETE FROM chunk_compressions WHERE chunk_id IN (SELECT id FROM chunks WHERE file_path IN (${placeholders}))`,
+	);
+	const delChunks = this.db.prepare(`DELETE FROM chunks WHERE file_path IN (${placeholders})`);
+	const run = immediateTransaction(this.db, (batches: string[][]) => {
+		for (const batch of batches) {
+			// Collect the rowids first, then delete by an inlined literal list:
+			// each value is a rowid seek on vec0, where `rowid IN (subquery)`
+			// scans every stored vector. Inlined, not bound: a JS number binds
+			// as REAL and vec0 rejects it.
+			if (hasVec) {
+				const rids = (rowidsOf.all(...batch) as { rowid: number }[]).map((r) => Number(r.rowid));
+				if (rids.length > 0 && rids.every((r) => Number.isSafeInteger(r))) {
+					for (const group of batchedParams(rids)) {
+						this.db.prepare(`DELETE FROM chunks_vec WHERE rowid IN (${group.join(",")})`).run();
+					}
+				}
 			}
-		});
-		run([...batchedParams(filePaths)]);
+			delComp.run(...batch);
+			delChunks.run(...batch);
+		}
+	});
+	run([...batchedParams(filePaths)]);
 	}
-
 	getCachedCompression(chunkId: string, level: string): string | null {
 		try {
 			const row = this.db
@@ -316,6 +329,23 @@ export class VectorStore {
 			return Object.fromEntries(rows.map((r) => [r.file_path, r.n]));
 		} catch {
 			return {};
+		}
+	}
+
+	/**
+	 * Language of every indexed file, taken from its first chunk in rowid
+	 * order (a file's chunks all share one language). One indexed GROUP BY
+	 * scan, so a pass that only needs "is this file code or prose?" does not
+	 * load every chunk's text to find out.
+	 */
+	fileLanguages(): Map<string, string> {
+		try {
+			const rows = this.db
+				.prepare("SELECT file_path, language FROM chunks WHERE rowid IN (SELECT MIN(rowid) FROM chunks GROUP BY file_path)")
+				.all() as { file_path: string; language: string }[];
+			return new Map(rows.map((r) => [r.file_path, r.language]));
+		} catch {
+			return new Map();
 		}
 	}
 

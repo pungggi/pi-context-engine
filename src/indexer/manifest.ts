@@ -19,6 +19,10 @@ interface ManifestData {
 	files?: Record<string, string>;
 	last_git_sha?: string | null;
 	embedding_dim?: number | null;
+	/** FTS delete layout the writing build maintained (FTS_ROWID_LAYOUT). */
+	fts_layout?: number;
+	/** Per prose file: content hash (16 hex) its reference edges were derived from. */
+	refs?: Record<string, string>;
 }
 
 export class Manifest {
@@ -29,6 +33,8 @@ export class Manifest {
 	private storeResetNeeded = false;
 	private lastGitShaValue: string | null = null;
 	private embeddingDimValue: number | null = null;
+	private ftsLayoutValue: number | null = null;
+	private refHashes: Record<string, string> = {};
 
 	constructor(private readonly manifestPath: string) {
 		if (!fs.existsSync(manifestPath)) return;
@@ -53,6 +59,8 @@ export class Manifest {
 				this.entries = files ?? {};
 				this.lastGitShaValue = loaded.last_git_sha ?? null;
 				this.embeddingDimValue = loaded.embedding_dim ?? null;
+				this.ftsLayoutValue = loaded.fts_layout ?? null;
+				this.refHashes = loaded.refs && typeof loaded.refs === "object" ? loaded.refs : {};
 			}
 		} catch {
 			// corrupt JSON — falls through to the reset below
@@ -83,6 +91,32 @@ export class Manifest {
 	set embeddingDim(value: number | null) {
 		this.embeddingDimValue = value;
 	}
+	/**
+	 * FTS delete layout of the build that last wrote this manifest, or null
+	 * for a manifest from before the rowid map existed. Null means the FTS
+	 * table may hold rows that build inserted without maintaining the map.
+	 */
+	get ftsLayout(): number | null {
+		return this.ftsLayoutValue;
+	}
+	set ftsLayout(value: number | null) {
+		this.ftsLayoutValue = value;
+	}
+	/**
+	 * Content hash (first 16 hex of the manifest hash) a prose file's document
+	 * reference edges were derived from. Equal to `getHash(file)` means the
+	 * edges match the indexed content, which the batch loop just verified
+	 * against disk — so the next run can skip re-reading the file. A file
+	 * with no entry (new, changed, or a run that never reached the pass) is
+	 * always re-derived.
+	 */
+	refHash(filePath: string): string | undefined {
+		return this.refHashes[filePath];
+	}
+	setRefHash(filePath: string, hash: string): void {
+		this.refHashes[filePath] = hash;
+	}
+
 	get fileEntries(): Record<string, string> {
 		return this.entries;
 	}
@@ -92,6 +126,7 @@ export class Manifest {
 
 	clearEntries(): void {
 		this.entries = {};
+		this.refHashes = {};
 	}
 
 	getHash(filePath: string): string | undefined {
@@ -104,6 +139,7 @@ export class Manifest {
 
 	remove(filePath: string): void {
 		delete this.entries[filePath];
+		delete this.refHashes[filePath];
 	}
 
 	hasChanged(filePath: string, contentHash: string): boolean {
@@ -118,6 +154,8 @@ export class Manifest {
 				files: this.entries,
 				last_git_sha: this.lastGitShaValue,
 				embedding_dim: this.embeddingDimValue,
+				fts_layout: this.ftsLayoutValue,
+				refs: this.refHashes,
 			}),
 		);
 	}

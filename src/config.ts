@@ -2,7 +2,8 @@
  * Configuration loading — port of upstream `context_engine/config.py` (MIT).
  * Global config lives in `~/.pi-context-engine/config.yaml`; per-project
  * overrides in `.context-engine.yaml` (same filename upstream uses, so the
- * two tools can coexist in one repo).
+ * two tools can coexist in one repo) and, more specific still, in
+ * `.pi/context-engine.yaml` (pi's project-local directory, see below).
  */
 import fs from "node:fs";
 import os from "node:os";
@@ -12,6 +13,13 @@ import YAML from "yaml";
 export const PCE_HOME = path.join(os.homedir(), ".pi-context-engine");
 export const DEFAULT_GLOBAL_PATH = path.join(PCE_HOME, "config.yaml");
 export const PROJECT_CONFIG_NAME = ".context-engine.yaml";
+/**
+ * Personal project config, inside pi's project-local `.pi/` directory. That
+ * directory is git-ignored wherever pi keeps its session state, so it is where
+ * a machine-specific value belongs (thread count, storage path, an Ollama URL)
+ * rather than in the root file the whole team shares.
+ */
+export const PROJECT_LOCAL_CONFIG = path.join(".pi", "context-engine.yaml");
 
 export const DEFAULT_IGNORE: string[] = [
 	// Version control
@@ -287,17 +295,29 @@ function readYaml(filePath: string): any {
 	}
 }
 
-export function loadConfig(globalPath: string = DEFAULT_GLOBAL_PATH, projectPath?: string): Config {
+/**
+ * Defaults ← global file ← each project file in order. A later layer overrides
+ * the previous one per key; a list value (indexer.ignore) replaces the earlier
+ * list on top of the built-in defaults. Missing files are simply absent layers.
+ */
+export function loadConfig(globalPath: string = DEFAULT_GLOBAL_PATH, ...projectPaths: string[]): Config {
 	const config = defaultConfig();
-	const globalData = readYaml(globalPath);
-	const projectData = projectPath ? readYaml(projectPath) : {};
-	applyDict(config, deepMerge(globalData, projectData));
+	const merged = [globalPath, ...projectPaths].map((p) => readYaml(p)).reduce((base, data) => deepMerge(base, data), {});
+	applyDict(config, merged);
 	return config;
 }
 
-/** Load config for a project directory, auto-discovering the project config file. */
-export function loadConfigForProject(projectDir: string): Config {
-	return loadConfig(DEFAULT_GLOBAL_PATH, path.join(projectDir, PROJECT_CONFIG_NAME));
+/**
+ * Load config for a project directory: global, then `.context-engine.yaml`,
+ * then `.pi/context-engine.yaml`. `globalPath` is only a seam for tests, so
+ * they never depend on the machine's real global file.
+ */
+export function loadConfigForProject(projectDir: string, globalPath: string = DEFAULT_GLOBAL_PATH): Config {
+	return loadConfig(
+		globalPath,
+		path.join(projectDir, PROJECT_CONFIG_NAME),
+		path.join(projectDir, PROJECT_LOCAL_CONFIG),
+	);
 }
 
 /** Env var `PCE_OLLAMA_URL` wins over config, mirroring upstream `CCE_OLLAMA_URL`. */

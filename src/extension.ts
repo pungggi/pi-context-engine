@@ -45,7 +45,7 @@ const AUTO_INDEX_DELAY_MS = 2000;
 
 export default function contextEngineExtension(pi: ExtensionAPI) {
 	const MAX_AUTO_FILES_HINT =
-		"raise indexer.max_auto_files (~/.pi-context-engine/config.yaml or the project's .context-engine.yaml)";
+		"raise indexer.max_auto_files (~/.pi-context-engine/config.yaml, or .context-engine.yaml / .pi/context-engine.yaml in the project)";
 
 	/** One-line pause notice for /context-status and the index_status tool: the
 	 * most likely question there is "why is my index not updating?" */

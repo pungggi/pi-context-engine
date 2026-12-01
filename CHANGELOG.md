@@ -2,6 +2,18 @@
 
 All notable changes to `pi-context-engine`. Versions are tag-driven: pushing `vX.Y.Z` triggers CI to publish with OIDC + provenance (see `docs/PUBLISHING.md`). Date format: YYYY-MM-DD.
 
+## 0.13.1 - 2026-12-01
+
+### Added
+
+- **Project-local config under `.pi/`.** `.pi/context-engine.yaml` in a
+  project is read after the global file and the root `.context-engine.yaml`,
+  overriding both per key. Why: `.pi/` is pi's project-local directory and
+  git-ignored wherever pi keeps its session state, so a machine-specific value
+  (`indexer.embed_threads`, a storage path, an Ollama URL) belongs there
+  rather than in the root file a whole team shares. A broken file fails by
+  name instead of being ignored.
+
 ## 0.13.0 - 2026-12-01
 
 ### Added

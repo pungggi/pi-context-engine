@@ -374,11 +374,18 @@ export class GraphStore {
 					this.db
 						.prepare(`DELETE FROM pagerank_nodes WHERE node_id IN (${idPh})`).run(...idBatch);
 				}
-				const srcPh = nodeIds.map(() => "?").join(",");
-				this.db.prepare("DELETE FROM edges WHERE source_id IN (" + srcPh + ")").run(...nodeIds);
+				// Batched like the node deletes above: a batch of 500 large bundled files
+				// can own far more nodes than SQLite accepts variables in one statement
+				// (32,766), which failed the whole delete with "too many SQL variables".
+				for (const srcBatch of batchedParams(nodeIds)) {
+					const srcPh = srcBatch.map(() => "?").join(",");
+					this.db.prepare("DELETE FROM edges WHERE source_id IN (" + srcPh + ")").run(...srcBatch);
+				}
 				if (chunkNodeIds.length > 0) {
-					const tgtPh = chunkNodeIds.map(() => "?").join(",");
-					this.db.prepare("DELETE FROM edges WHERE target_id IN (" + tgtPh + ")").run(...chunkNodeIds);
+					for (const tgtBatch of batchedParams(chunkNodeIds)) {
+						const tgtPh = tgtBatch.map(() => "?").join(",");
+						this.db.prepare("DELETE FROM edges WHERE target_id IN (" + tgtPh + ")").run(...tgtBatch);
+					}
 				}
 				const filePh = batch.map(() => "?").join(",");
 				this.db.prepare("DELETE FROM pagerank WHERE file_path IN (" + filePh + ")").run(...batch);

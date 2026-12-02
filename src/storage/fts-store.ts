@@ -286,11 +286,13 @@ export class FTSStore {
 		if (filePaths.length === 0) return;
 		const batches = [...batchedParams(filePaths)];
 		if (!this.ensureRowidIndex()) {
-			const legacy = this.db.prepare(
-				`DELETE FROM chunks_fts WHERE file_path IN (${filePaths.map(() => "?").join(",")})`,
-			);
+			// Prepared per batch, like the rowid path below: one statement for all
+			// paths would take fewer values than placeholders on all but the last batch.
 			const runLegacy = immediateTransaction(this.db, (groups: string[][]) => {
-				for (const batch of groups) legacy.run(...batch);
+				for (const batch of groups) {
+					const ph = batch.map(() => "?").join(",");
+					this.db.prepare(`DELETE FROM chunks_fts WHERE file_path IN (${ph})`).run(...batch);
+				}
 			});
 			runLegacy(batches);
 			return;

@@ -2,6 +2,27 @@
 
 All notable changes to `pi-context-engine`. Versions are tag-driven: pushing `vX.Y.Z` triggers CI to publish with OIDC + provenance (see `docs/PUBLISHING.md`). Date format: YYYY-MM-DD.
 
+## 0.13.3 - 2026-12-02
+
+### Fixed
+
+- **Deleting more than 500 files in one call no longer fails the run.** Two
+  latent bugs in the bulk delete path, one per store:
+  - The vector store (and the FTS fallback path) prepared their delete
+    statements once with a placeholder for every path, then ran them once per
+    batch of 500; with more than one batch SQLite rejected every batch but the
+    last (`Too few parameter values were provided`). They are now prepared
+    per batch.
+  - The graph store deleted the edges of all nodes of a 500-file batch in one
+    statement. Bundled files own thousands of nodes each, far above SQLite's
+    32,766-variable ceiling (`too many SQL variables`). Those deletes are now
+    batched like the node deletes.
+
+  Why it surfaced now: nothing deleted that many files at once until 0.13.2
+  ignored `.vscode-test/`, and the first run on a VS Code extension project
+  then failed at the prune step (4,827 files), on every later run too.
+  Affected indexes recover on their next run.
+
 ## 0.13.2 - 2026-12-02
 
 ### Fixed

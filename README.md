@@ -405,7 +405,10 @@ Environment overrides:
 - **`PCE_RECALL_DISPLAY_CAP`**: how many recall hits to show (default 7).
 - **`PCE_INDEX_WORKER`**: `0` disables the index worker thread; any other
   value is used as the worker entry file (for smoke tests). Without the
-  variable the package's compiled `dist/indexer/worker.js` is used.
+  variable the package's compiled `dist/indexer/worker.js` is used, provided
+  it matches the sources: `npm run build` writes `dist/build-stamp.json` with
+  a content hash of `src/`, which the runtime compares (a `dist/` without a
+  stamp must be newer than `src/`).
 - **`PCE_EMBED_THREADS`**: ONNX intra-op threads for the local embedder; wins
   over `indexer.embed_threads`. `0` is the library default.
 

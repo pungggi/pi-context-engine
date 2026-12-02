@@ -6,9 +6,12 @@
  * - `PCE_INDEX_WORKER=0` disables the thread (escape hatch for an environment
  *   where Worker threads misbehave); any other non-empty value is used as the
  *   worker entry, bypassing the build checks (tests and manual smoke runs).
- * - Otherwise `dist/indexer/worker.js` of THIS package. It must not be older
- *   than `src/`: a stale build would run last week's pipeline against an
- *   index this build's main thread also reads.
+ * - Otherwise `dist/indexer/worker.js` of THIS package. It must match the
+ *   sources it was built from: a stale build would run last week's pipeline
+ *   against an index this build's main thread also reads. Freshness is a
+ *   CONTENT comparison against `dist/build-stamp.json` when the build wrote
+ *   one (see build-stamp.ts for why mtimes cannot decide this in an installed
+ *   package); builds without a stamp fall back to the mtime rule.
  * - A worker that fails to START (cannot load, native module missing in a
  *   worker) falls back to the calling thread and says so once via
  *   `onFallback`. A failure after it started is a real indexing error and is
@@ -20,6 +23,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { Worker } from "node:worker_threads";
 import type { Config } from "../config.js";
 import { indexStorageBase, runIndexing, type IndexCallbacks, type IndexResult } from "./pipeline.js";
+import { BUILD_STAMP_FILE, readBuildStamp, sourceTreeHash } from "./build-stamp.js";
 import { deserializeError, type IndexWorkerMessage, type IndexWorkerOptions, type IndexWorkerRequest } from "./worker-protocol.js";
 
 export type OffloadMode = "worker" | "in-process";
@@ -77,9 +81,21 @@ function resolveNow(moduleUrl: string): ResolvedWorker {
 		return { url: null, reason: "no compiled index worker — run `npm run build` in the package (npm installs ship one)" };
 	}
 	const sourceDir = path.resolve(here, "..", "..", "src");
-	if (fs.existsSync(sourceDir) && newestSourceMtime(sourceDir) > fs.statSync(workerFile).mtimeMs) {
-		return { url: null, reason: "the compiled index worker is older than the sources — run `npm run build` in the package" };
+	const stale = (): ResolvedWorker => ({
+		url: null,
+		reason: "the compiled index worker is older than the sources — run `npm run build` in the package",
+	});
+
+	// Preferred: the build stamped dist/ with a hash of src/. mtimes are meaningless
+	// in an installed package (npm sets them at extraction, dist/ before src/).
+	const stamp = readBuildStamp(path.join(path.dirname(workerFile), "..", BUILD_STAMP_FILE));
+	if (stamp) {
+		const current = sourceTreeHash(sourceDir);
+		return current === null || current === stamp.srcHash ? { url: pathToFileURL(workerFile), reason: null } : stale();
 	}
+
+	// No stamp (built with a bare tsc, or before the stamp existed): mtime rule.
+	if (fs.existsSync(sourceDir) && newestSourceMtime(sourceDir) > fs.statSync(workerFile).mtimeMs) return stale();
 	return { url: pathToFileURL(workerFile), reason: null };
 }
 

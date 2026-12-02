@@ -19,6 +19,7 @@ import { ContextEngine } from "../src/engine.js";
 import { defaultConfig, type Config } from "../src/config.js";
 import { AutomaticIndexFileLimitError, type IndexCallbacks } from "../src/indexer/pipeline.js";
 import { resolveEmbedThreads } from "../src/indexer/embedder.js";
+import { writeBuildStamp } from "../src/indexer/build-stamp.js";
 import {
 	resetIndexWorkerCache,
 	resolveIndexWorker,
@@ -166,6 +167,44 @@ describe("resolveIndexWorker", () => {
 		expect(fresh.reason).toBeNull();
 		expect(fs.existsSync(fileURLToPath(fresh.url!))).toBe(true);
 	});
+
+	it("trusts a build stamp over extraction-order mtimes", () => {
+		setEnv("PCE_INDEX_WORKER", undefined);
+		const pkg = tempDir("pce-pkg-");
+		const src = path.join(pkg, "src");
+		const dist = path.join(pkg, "dist");
+		fs.mkdirSync(path.join(src, "indexer"), { recursive: true });
+		fs.mkdirSync(path.join(dist, "indexer"), { recursive: true });
+		fs.writeFileSync(path.join(src, "indexer", "offload.ts"), "export {};\n");
+		fs.writeFileSync(path.join(src, "indexer", "pipeline.ts"), "export const same = 1;\n");
+		fs.writeFileSync(path.join(dist, "indexer", "worker.js"), "// fresh build\n");
+		const moduleUrl = pathToFileURL(path.join(src, "indexer", "offload.ts")).href;
+
+		// What an npm install looks like: dist/ is extracted BEFORE src/, so the
+		// worker is "older" than every source although the build is fresh.
+		const older = new Date(Date.now() - 60_000);
+		fs.utimesSync(path.join(dist, "indexer", "worker.js"), older, older);
+		resetIndexWorkerCache();
+		expect(resolveIndexWorker(moduleUrl).reason).toMatch(/older than the sources/);
+
+		// The stamp the build wrote settles it: same content, same build.
+		writeBuildStamp({ distDir: dist, srcDir: src });
+		resetIndexWorkerCache();
+		const fresh = resolveIndexWorker(moduleUrl);
+		expect(fresh.reason).toBeNull();
+		expect(fs.existsSync(fileURLToPath(fresh.url!))).toBe(true);
+
+		// A source edited after the build is stale whatever its mtime claims…
+		fs.writeFileSync(path.join(src, "indexer", "pipeline.ts"), "export const changed = 2;\n");
+		fs.utimesSync(path.join(src, "indexer", "pipeline.ts"), older, older);
+		resetIndexWorkerCache();
+		expect(resolveIndexWorker(moduleUrl).reason).toMatch(/older than the sources/);
+
+		// …and a CRLF checkout of the very same sources is still the same build.
+		fs.writeFileSync(path.join(src, "indexer", "pipeline.ts"), "export const same = 1;\r\n");
+		resetIndexWorkerCache();
+		expect(resolveIndexWorker(moduleUrl).reason).toBeNull();
+	})
 
 	it("honours the PCE_INDEX_WORKER override in both directions", () => {
 		setEnv("PCE_INDEX_WORKER", "0");

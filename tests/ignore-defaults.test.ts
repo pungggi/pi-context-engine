@@ -80,6 +80,20 @@ describe("default ignore: ambiguous names are root-only", () => {
 		expect(files.filter((f) => /(^|\/)(build|dist)\//.test(f))).toEqual([]);
 	});
 
+	it("skips the VS Code builds that @vscode/test-electron downloads", async () => {
+		const { engine } = await harness({
+			// One downloaded build: bundled app code, not the project's sources. No
+			// segment named like another default ignore (out, dist, build), so only
+			// the .vscode-test rule can keep it out.
+			".vscode-test/vscode-win32-x64-archive-1.147.0/abc123/resources/app/extensions/foo/main.js": "export const app = 1;\n",
+			"src/extension.ts": "export const extension = 1;\n",
+		});
+		const result = await engine.reindex({});
+		expect(result.errors).toEqual([]);
+		const files = Object.keys(engine.backend.fileChunkCounts());
+		expect(files).toEqual(["src/extension.ts"]);
+	});
+
 	it("applies the same root rule to directory and file targets", async () => {
 		const { engine, projectDir } = await harness({
 			"src/storage/store.ts": "export function storeIt() {\n  return 1;\n}\n",

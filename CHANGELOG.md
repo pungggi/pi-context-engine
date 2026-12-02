@@ -2,6 +2,49 @@
 
 All notable changes to `pi-context-engine`. Versions are tag-driven: pushing `vX.Y.Z` triggers CI to publish with OIDC + provenance (see `docs/PUBLISHING.md`). Date format: YYYY-MM-DD.
 
+## 0.13.2 - 2026-12-02
+
+### Fixed
+
+- **Indexing no longer runs out of tree-sitter memory mid-run and silently
+  drops the rest of the project.** The chunker parsed every JS/TS file twice
+  and never released the parse trees. web-tree-sitter 0.22 keeps each tree on
+  its own WASM heap (2 GB ceiling) and frees it only on `tree.delete()`. One
+  1.5 MB bundle leaked about 75 MB per parse, so a run over a few hundred
+  bundled files hit the ceiling; tree-sitter then aborted and every later
+  parse failed. On a VS Code extension project that meant the toast
+  `watcher reindex hit 505 error(s)` on every edit, and all 37 files of
+  `src/` stayed out of the index while 4,827 downloaded VS Code files were in
+  it. All three parse paths now release their tree; that project indexes with
+  0 errors.
+- **A tree-sitter runtime abort costs one clear error, not one per file.**
+  Should the runtime abort again, the run reports `Tree-sitter aborted while
+  chunking <file> (<reason>). N later file(s) were skipped instead of failing
+  one by one; they are retried on the next run.` Why: after an abort every
+  later parse fails the same way, and hundreds of identical errors buried
+  the one line that named the cause.
+- **An npm install no longer looks like a stale build.** The worker freshness
+  check compared mtimes, but npm stamps each file with its extraction time in
+  tarball order (`dist/` before `src/`), so the compiled worker was always a
+  few hundred ms "older" than the sources. Installed 0.13.x therefore fell
+  back to indexing on the pi thread, bringing back the UI stalls 0.13.0
+  removed, and showed a `run npm run build` warning that a user could not
+  act on. `npm run build` now writes `dist/build-stamp.json` with a content
+  hash of the sources; the runtime compares content, ignoring line endings.
+  A `dist/` without a stamp keeps the mtime rule.
+- **Watcher warnings name the cause and stop repeating.** The toast now
+  carries the first error (`watcher reindex hit 505 error(s); first: Chunking
+  failed for …`), and an unchanged watcher warning (errors, failure, or
+  worker fallback) is shown once per 10 minutes instead of on every tick.
+  Why: while a cause persists each watcher run repeats it, and five identical
+  toasts in a row said nothing about what to fix.
+
+### Changed
+
+- **`.vscode-test` is ignored by default.** `@vscode/test-electron` downloads
+  a complete VS Code build per version into it: thousands of bundled files
+  that are not the project's code (98 % of one extension's index).
+
 ## 0.13.1 - 2026-12-01
 
 ### Added

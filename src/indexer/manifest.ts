@@ -4,6 +4,7 @@
  */
 import fs from "node:fs";
 import { atomicWriteText } from "../utils.js";
+import type { ProjectProfile } from "./model-resolver.js";
 
 /**
  * v4 (2026-10-25): prose files chunk into heading/paragraph sections instead
@@ -19,10 +20,37 @@ interface ManifestData {
 	files?: Record<string, string>;
 	last_git_sha?: string | null;
 	embedding_dim?: number | null;
+	/** Issue #53: model id the last run embedded with (null = pre-0.14 manifest,
+	 * which the migration gate reads as the legacy per-backend default). */
+	embedding_model?: string | null;
+	/** Issue #53 (PR2 groundwork): model id each file's vectors were embedded
+	 * with. Parallel map — absent entry = legacy — so no schema bump. PR 1
+	 * records it; a per-file mismatch will trigger re-embedding of just that
+	 * file once PR 2 partitions the vector table per model. */
+	file_models?: Record<string, string>;
+	/** Issue #53: project file-mix verdict the auto model pick was based on. */
+	embedding_profile?: {
+		codeFiles?: number;
+		proseFiles?: number;
+		codeRatio?: number;
+		kind?: string;
+	} | null;
 	/** FTS delete layout the writing build maintained (FTS_ROWID_LAYOUT). */
 	fts_layout?: number;
 	/** Per prose file: content hash (16 hex) its reference edges were derived from. */
 	refs?: Record<string, string>;
+}
+
+/** Validate an on-disk embedding_profile object; null unless the shape fits. */
+function parseProfile(raw: unknown): ProjectProfile | null {
+	if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+	const p = raw as Record<string, unknown>;
+	if (p.kind !== "code" && p.kind !== "prose") return null;
+	const codeFiles = p.codeFiles;
+	const proseFiles = p.proseFiles;
+	const codeRatio = p.codeRatio;
+	if (typeof codeFiles !== "number" || typeof proseFiles !== "number" || typeof codeRatio !== "number") return null;
+	return { codeFiles, proseFiles, codeRatio, kind: p.kind };
 }
 
 export class Manifest {
@@ -33,6 +61,9 @@ export class Manifest {
 	private storeResetNeeded = false;
 	private lastGitShaValue: string | null = null;
 	private embeddingDimValue: number | null = null;
+	private embeddingModelValue: string | null = null;
+	private fileModels: Record<string, string> = {};
+	private embeddingProfileValue: ProjectProfile | null = null;
 	private ftsLayoutValue: number | null = null;
 	private refHashes: Record<string, string> = {};
 
@@ -59,6 +90,12 @@ export class Manifest {
 				this.entries = files ?? {};
 				this.lastGitShaValue = loaded.last_git_sha ?? null;
 				this.embeddingDimValue = loaded.embedding_dim ?? null;
+				this.embeddingModelValue = typeof loaded.embedding_model === "string" ? loaded.embedding_model : null;
+				this.fileModels =
+					loaded.file_models && typeof loaded.file_models === "object" && !Array.isArray(loaded.file_models)
+						? (loaded.file_models as Record<string, string>)
+						: {};
+				this.embeddingProfileValue = parseProfile(loaded.embedding_profile);
 				this.ftsLayoutValue = loaded.fts_layout ?? null;
 				this.refHashes = loaded.refs && typeof loaded.refs === "object" ? loaded.refs : {};
 			}
@@ -90,6 +127,30 @@ export class Manifest {
 	}
 	set embeddingDim(value: number | null) {
 		this.embeddingDimValue = value;
+	}
+	/** Model id the last completed run embedded with, or null for a manifest
+	 * from before model identity was recorded (read as the legacy default by
+	 * the pipeline's migration gate). */
+	get embeddingModel(): string | null {
+		return this.embeddingModelValue;
+	}
+	set embeddingModel(value: string | null) {
+		this.embeddingModelValue = value;
+	}
+	/** Project file-mix profile persisted by the last full walk (issue #53). */
+	get embeddingProfile(): ProjectProfile | null {
+		return this.embeddingProfileValue;
+	}
+	set embeddingProfile(value: ProjectProfile | null) {
+		this.embeddingProfileValue = value;
+	}
+	/** Model id the file's stored vectors were embedded with; undefined for
+	 * files indexed before per-file identity was recorded. */
+	fileModel(filePath: string): string | undefined {
+		return this.fileModels[filePath];
+	}
+	setFileModel(filePath: string, model: string): void {
+		this.fileModels[filePath] = model;
 	}
 	/**
 	 * FTS delete layout of the build that last wrote this manifest, or null
@@ -127,6 +188,7 @@ export class Manifest {
 	clearEntries(): void {
 		this.entries = {};
 		this.refHashes = {};
+		this.fileModels = {};
 	}
 
 	getHash(filePath: string): string | undefined {
@@ -140,6 +202,7 @@ export class Manifest {
 	remove(filePath: string): void {
 		delete this.entries[filePath];
 		delete this.refHashes[filePath];
+		delete this.fileModels[filePath];
 	}
 
 	hasChanged(filePath: string, contentHash: string): boolean {
@@ -154,6 +217,9 @@ export class Manifest {
 				files: this.entries,
 				last_git_sha: this.lastGitShaValue,
 				embedding_dim: this.embeddingDimValue,
+				embedding_model: this.embeddingModelValue,
+				file_models: this.fileModels,
+				embedding_profile: this.embeddingProfileValue,
 				fts_layout: this.ftsLayoutValue,
 				refs: this.refHashes,
 			}),

@@ -13,7 +13,7 @@ import { Chunker, isAstLanguage, isParserRuntimeFault, warmupLanguages } from ".
 import { chunkProse, extractDocLinkTargets, isProseLanguage, proseHasStructure } from "./prose-chunker.js";
 import { chunkSemanticProse } from "./semantic-chunker.js";
 import { applyContextHeaderToChunk, stripContextHeader } from "./context-header.js";
-import { Embedder, selectBackend, resolveEmbedThreads } from "./embedder.js";
+import { Embedder, selectBackend, resolveEmbedThreads, DEFAULT_LOCAL_MODEL, DEFAULT_OLLAMA_MODEL } from "./embedder.js";
 import { EmbeddingCache } from "./embedding-cache.js";
 import { Manifest, CURRENT_SCHEMA_VERSION } from "./manifest.js";
 import { loadIgnorePatterns, matchesAny } from "./ignorefile.js";
@@ -809,27 +809,42 @@ async function runIndexingLocked(
 	// undeletable, which is how this was caught).
 	try {
 
-		// Dimension migration: a backend swap invalidates every stored vector.
-		// Both signals count: the manifest dim (recorded at the last run) AND the
-		// dim declared by the on-disk chunks_vec DDL. The store can disagree with
-		// the manifest in either direction (stores from a mixed-backend past, or a
-		// wiped-rows table); catching it here clears the manifest too, so the
-		// table rebuild ensureVecTable() performs cannot strand metadata for files
-		// whose content hashes would otherwise skip re-chunking.
+		// Dimension/model migration: a backend or model swap invalidates every
+		// stored vector. Three signals count: the manifest dim (recorded at the
+		// last run), the dim declared by the on-disk chunks_vec DDL, and — issue
+		// #53 — the model IDENTITY: MiniLM, gte-small and bge-small are all
+		// 384-dim, so a dim check alone let a same-dim model swap keep the
+		// previous model's vectors in vectors.db for unchanged files (content
+		// hash matches → file skipped) while EmbeddingCache, salted by
+		// backend:model, correctly missed — a silently mixed-model index. A
+		// manifest from before model identity was recorded (null) reads as the
+		// legacy per-backend default, so a legacy index only migrates when the
+		// model actually differs from it.
 		if (fileList.length > 0 && manifest.hasEntries) {
 			const { embedder: emb } = await ensureEmbedder();
 			const storeDim = backend.declaredVecDim();
-			if (
+			const dimChanged =
 				(manifest.embeddingDim !== null && manifest.embeddingDim !== emb.dimension) ||
-				(storeDim !== null && storeDim !== emb.dimension)
-			) {
+				(storeDim !== null && storeDim !== emb.dimension);
+			const legacyDefaultModel = emb.backendName === "ollama" ? DEFAULT_OLLAMA_MODEL : DEFAULT_LOCAL_MODEL;
+			const indexedModel = manifest.embeddingModel ?? legacyDefaultModel;
+			const modelChanged = indexedModel !== emb.modelName;
+			if (dimChanged || modelChanged) {
 				log?.(
-					`  [migration] embedding dim changed (manifest=${manifest.embeddingDim ?? "?"}, store=${storeDim ?? "?"} → ${emb.dimension}, backend=${emb.backendName}) — forcing full reindex`,
+					`  [migration] embedding model changed (${indexedModel} → ${emb.modelName}, dim manifest=${manifest.embeddingDim ?? "?"}, store=${storeDim ?? "?"} → ${emb.dimension}, backend=${emb.backendName}) — forcing full reindex`,
 				);
 				manifest.clearEntries();
-				// The dim swap dropped stored vectors (git history included); reset
+				// The model swap dropped stored vectors (git history included); reset
 				// the pointer so the next full run re-fetches those commits too.
 				manifest.lastGitSha = null;
+				// Targeted runs walk one subtree, so clearEntries alone would leave
+			// the untouched siblings' old-model vectors searchable — a mixed-model
+			// index until the next full run. Wipe their rows so the index stays
+			// consistent (empty beats mixed). Full runs re-index everything anyway,
+				// and dim changes already rebuild the vec table.
+				if (modelChanged && !dimChanged && targetPath !== null && preMigrationPaths.length > 0) {
+					backend.deleteByFiles(preMigrationPaths);
+				}
 				migrationRun = true;
 			}
 		}
@@ -1091,6 +1106,13 @@ async function runIndexingLocked(
 			}
 			if (b.batchChunks.length > 0 || b.batchFilesToReplace.length > 0) {
 				for (const [rel, hash] of b.batchManifestUpdates) manifest.update(rel, hash);
+				// Issue #53: record which model each file's vectors were embedded
+				// with (PR 2 partitions the vec table per model; a file whose model
+				// changes will re-embed alone). Absent entry = legacy manifest.
+				const runModel = holders.embedder?.modelName;
+				if (runModel) {
+					for (const [rel] of b.batchManifestUpdates) manifest.setFileModel(rel, runModel);
+				}
 				result.indexedFiles.push(...b.batchIndexed);
 				result.totalChunks += b.batchChunks.length;
 			}
@@ -1103,6 +1125,7 @@ async function runIndexingLocked(
 			return (async () => {
 				const { embedder: emb, cache: cch } = await ensureEmbedder();
 				manifest.embeddingDim = emb.dimension;
+				manifest.embeddingModel = emb.modelName;
 				return embedChunks(b.batchChunks, emb, cch);
 			})();
 		};
@@ -1335,6 +1358,7 @@ async function runIndexingLocked(
 				if (git.chunks.length > 0) {
 					const { embedder: emb, cache: cch } = await ensureEmbedder();
 					manifest.embeddingDim = emb.dimension;
+					manifest.embeddingModel = emb.modelName;
 					phase?.(`Embedding ${git.chunks.length} git commits…`);
 					const stats = await embedChunks(git.chunks, emb, cch);
 					totalCacheHits += stats.hits;
@@ -1371,7 +1395,10 @@ async function runIndexingLocked(
 			result.cacheMisses = totalCacheMisses;
 		}
 
-		if (holders.embedder) manifest.embeddingDim = holders.embedder.dimension;
+		if (holders.embedder) {
+			manifest.embeddingDim = holders.embedder.dimension;
+			manifest.embeddingModel = holders.embedder.modelName;
+		}
 		manifest.save();
 		return result;
 	} finally {

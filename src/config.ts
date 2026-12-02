@@ -9,6 +9,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import YAML from "yaml";
+import { DEFAULT_CODE_MODEL, DEFAULT_PROSE_MODEL } from "./indexer/embedder.js";
+import { DEFAULT_CODE_RATIO } from "./indexer/model-resolver.js";
 
 export const PCE_HOME = path.join(os.homedir(), ".pi-context-engine");
 export const DEFAULT_GLOBAL_PATH = path.join(PCE_HOME, "config.yaml");
@@ -86,7 +88,16 @@ export interface Config {
 	/** R3: keep query-matching lines when truncating instead of the head. */
 	compressionQueryAware: boolean;
 	ollamaUrl: string;
+	/** Issue #53: "auto" (default: pick by project file mix), "local"
+	 * (legacy alias for all-MiniLM-L6-v2), or an explicit transformers.js
+	 * model id. Explicit values always win over auto. */
 	embeddingModel: string;
+	/** Local model auto-picked for prose-heavy projects (embedding.model: auto). */
+	embeddingProseModel: string;
+	/** Local model auto-picked for code-heavy projects (embedding.model: auto). */
+	embeddingCodeModel: string;
+	/** Code-file share at/above which "auto" picks the code model (0..1). */
+	embeddingCodeRatio: number;
 	ollamaEmbedModel: string;
 	/**
 	 * Inject the query-formulation guidance section into the system prompt
@@ -158,7 +169,10 @@ export function defaultConfig(): Config {
 		compressionModel: "phi3:mini",
 		compressionQueryAware: true,
 		ollamaUrl: "http://localhost:11434",
-		embeddingModel: "local",
+		embeddingModel: "auto",
+		embeddingProseModel: DEFAULT_PROSE_MODEL,
+		embeddingCodeModel: DEFAULT_CODE_MODEL,
+		embeddingCodeRatio: DEFAULT_CODE_RATIO,
 		ollamaEmbedModel: "nomic-embed-text",
 		guidanceEnabled: true,
 		retrievalConfidenceThreshold: 0.2,
@@ -199,6 +213,9 @@ const MAPPING: Record<string, keyof Config> = {
 	"compression.ollama_url": "ollamaUrl",
 	"guidance.enabled": "guidanceEnabled",
 	"embedding.model": "embeddingModel",
+	"embedding.prose_model": "embeddingProseModel",
+	"embedding.code_model": "embeddingCodeModel",
+	"embedding.code_ratio": "embeddingCodeRatio",
 	"embedding.ollama_model": "ollamaEmbedModel",
 	"retrieval.confidence_threshold": "retrievalConfidenceThreshold",
 	"retrieval.top_k": "retrievalTopK",
@@ -273,6 +290,16 @@ function applyDict(config: Config, data: any): void {
 				throw new Error(`config ${dotted} must be a non-negative integer (0 = library default)`);
 			}
 			config.indexerEmbedThreads = value;
+		} else if (attr === "embeddingCodeRatio") {
+			if (typeof value !== "number" || !Number.isFinite(value) || value < 0 || value > 1) {
+				throw new Error(`config ${dotted} must be a number between 0 and 1`);
+			}
+			config.embeddingCodeRatio = value;
+		} else if (attr === "embeddingModel" || attr === "embeddingProseModel" || attr === "embeddingCodeModel" || attr === "ollamaEmbedModel") {
+			if (typeof value !== "string" || value.trim() === "") {
+				throw new Error(`config ${dotted} must be a non-empty string`);
+			}
+			(config as any)[attr] = value;
 		} else if (attr === "indexerOffload") {
 			if (typeof value !== "boolean") throw new Error(`config ${dotted} must be true or false`);
 			config.indexerOffload = value;

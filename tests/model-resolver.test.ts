@@ -8,6 +8,7 @@
  */
 import { describe, expect, it } from "vitest";
 import {
+	classifyRelPath,
 	computeProjectProfile,
 	resolveLocalModel,
 	type ProjectProfile,
@@ -92,6 +93,26 @@ describe("computeProjectProfile (pure, over relative paths)", () => {
 		expect(p.proseFiles).toBe(2);
 		expect(p.codeFiles).toBe(0);
 		expect(p.kind).toBe("prose");
+	});
+
+	// Issue #56: "code" must not depend on which grammars the chunker ships.
+	it("mapped languages without a tree-sitter wasm count as code (.al, .rb, .sh, .swift, .kt, .cs)", () => {
+		for (const f of ["src/Page Customer.al", "lib/x.rb", "scripts/build.sh", "IOS/App.swift", "k/Main.kt", "c/Program.cs"]) {
+			expect(classifyRelPath(f), f).toBe("code");
+		}
+		const p = profileOf(["src/Page Customer.al", "src/Codeunit Post.al", "README.md"]);
+		expect(p.codeFiles).toBe(2);
+		expect(p.proseFiles).toBe(1);
+		expect(p.kind).toBe("code");
+	});
+
+	it("data/config formats are neither code nor prose, but stay in the denominator", () => {
+		for (const f of ["app.json", "ci.yml", "pyproject.toml", "pom.xml", "api.proto"]) {
+			expect(classifyRelPath(f), f).toBe("other");
+		}
+		const p = profileOf(["a.ts", "b.ts", "c.json", "d.yaml"]);
+		expect(p.codeFiles).toBe(2);
+		expect(p.codeRatio).toBeCloseTo(0.5, 5);
 	});
 
 	it("an empty project resolves to prose with ratio 0", () => {

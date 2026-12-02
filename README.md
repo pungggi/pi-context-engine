@@ -355,6 +355,13 @@ content actually is:
 - **Prose projects** get bge-small-en-v1.5.
 - The 40% threshold is configurable (`embedding.code_ratio`, 0..1).
 
+"Code" means any source extension the indexer knows, **whether or not the
+chunker has a tree-sitter grammar for it**: `.al` (Business Central), `.rb`,
+`.sh`, `.swift`, `.kt`, `.vue`, `.cs` … all count. Data/config formats
+(`.json`, `.yaml`, `.toml`, `.xml`, `.proto`) count toward neither bucket but
+stay in the ratio denominator. Only Markdown and unknown/extensionless files
+are prose.
+
 bge-small-en-v1.5 retrieves best with a query-side instruction
 ("Represent this sentence for searching relevant passages: "). The engine
 prepends it to queries only — never to indexed text — so no setup is needed.

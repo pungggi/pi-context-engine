@@ -51,6 +51,7 @@ export const LANGUAGE_MAP: Record<string, string> = {
 	".hs": "haskell",
 	".scala": "scala",
 	".dart": "dart",
+	".al": "al",
 	".vue": "vue",
 	".svelte": "svelte",
 	".pl": "perl",
@@ -65,3 +66,19 @@ export const LANGUAGE_MAP: Record<string, string> = {
 export function languageForExtension(ext: string): string {
 	return LANGUAGE_MAP[ext.toLowerCase()] ?? "plaintext";
 }
+
+/**
+ * Mapped extensions that are data/config rather than source code. Everything
+ * else in LANGUAGE_MAP counts as CODE for the auto embedding-model profile
+ * (issue #56), whether or not a tree-sitter wasm exists for it: `isAstLanguage`
+ * only covers the ~10 grammars the chunker ships, so keying "code" on it left
+ * .al, .rb, .sh, .swift, .kt, .vue, .svelte, .sql, .cs … counted as neither.
+ */
+export const DATA_EXTENSIONS: ReadonlySet<string> = new Set([
+	".json",
+	".yaml",
+	".yml",
+	".toml",
+	".xml",
+	".proto",
+]);

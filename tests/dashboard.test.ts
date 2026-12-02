@@ -70,7 +70,11 @@ describe("dashboard API payloads", () => {
 		expect(status.chunks).toBeGreaterThan(0);
 		expect(status.files).toBeGreaterThanOrEqual(3);
 		expect(status.indexing).toBe(true);
-		expect(status.config.embeddingModel).toBe("local");
+		expect(status.config.embeddingModel).toBe("auto");
+		// Issue #53: the status also exposes what the index actually embeds
+		// with (read from the manifest, no embedder init) and why.
+		expect(status.config.embeddingResolved).toBe("fake-embed");
+		expect(status.config.embeddingReason).toBe("code"); // .py/.ts repo
 		// untouched ledger
 		expect(status.stats.queries).toBe(0);
 	});

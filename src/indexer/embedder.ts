@@ -12,8 +12,27 @@ import { sha256Hex, yieldToEventLoop } from "../utils.js";
 export const DEFAULT_LOCAL_MODEL = "Xenova/all-MiniLM-L6-v2";
 /** R11: code-trained local embedder, measured in README (not a default — see eval table). */
 export const RECOMMENDED_CODE_MODEL = "michaelfeil/jina-embeddings-v2-base-code";
+/** Issue #53: prose-default local model — MTEB-EN 62.1 vs MiniLM ~56, same
+ * 384 dims and download class, MIT. Auto-picked for prose-heavy projects. */
+export const DEFAULT_PROSE_MODEL = "Xenova/bge-small-en-v1.5";
+/** Issue #53: same model as RECOMMENDED_CODE_MODEL, exposed under its new
+ * role: the auto-pick for code-heavy projects. */
+export const DEFAULT_CODE_MODEL = RECOMMENDED_CODE_MODEL;
 export const DEFAULT_OLLAMA_MODEL = "nomic-embed-text";
 export const DEFAULT_OLLAMA_URL = "http://localhost:11434";
+
+/**
+ * BGE v1.5 retrieval models require a query-side instruction (model card:
+ * "Represent this sentence for searching relevant passages: "). Applied to
+ * QUERIES only — never to indexed documents — and only for models whose card
+ * calls for it; MiniLM and jina need no instruction.
+ */
+export const BGE_QUERY_INSTRUCTION = "Represent this sentence for searching relevant passages: ";
+
+/** Query-side text prefix for a model id ("" when the model needs none). */
+export function queryPrefixForModel(modelName: string): string {
+	return /(^|\/)bge-[a-z0-9-]+-en-v1\.5$/i.test(modelName.trim()) ? BGE_QUERY_INSTRUCTION : "";
+}
 
 export interface EmbeddingBackend {
 	name: string;
@@ -185,7 +204,9 @@ export class LocalBackend implements EmbeddingBackend {
 
 	async embedQuery(query: string): Promise<number[]> {
 		const embed = await this.getPipeline();
-		return (await embed(query))[0]!;
+		// BGE v1.5 models retrieve best with the instruction on the query side
+		// only (issue #53); documents must NOT carry it.
+		return (await embed(queryPrefixForModel(this.modelName) + query))[0]!;
 	}
 }
 
@@ -343,7 +364,12 @@ export async function selectBackend(opts: {
 		throw new Error(`Unknown embedding backend '${forced}'. Expected "local" or "ollama".`);
 	}
 
-	const makeLocal = () => new LocalBackend(opts.model && opts.model !== "local" ? opts.model : DEFAULT_LOCAL_MODEL, undefined, opts.threads ?? 0);
+	const makeLocal = () =>
+		new LocalBackend(
+			opts.model && opts.model !== "local" && opts.model !== "auto" ? opts.model : DEFAULT_LOCAL_MODEL,
+			undefined,
+			opts.threads ?? 0,
+		);
 	const makeOllama = () => new OllamaBackend(opts.ollamaModel ?? DEFAULT_OLLAMA_MODEL, opts.ollamaUrl ?? DEFAULT_OLLAMA_URL);
 
 	let backend: EmbeddingBackend;

@@ -244,7 +244,7 @@ function renderOverview(st) {
       '</div>' +
     '</div>' +
     '<div class="panel"><h2>Configuration</h2><div class="cfg-list">' +
-      cfg('Embedding', st.config.embeddingModel) +
+      cfg('Embedding', embeddingLabel(st.config)) +
       cfg('Chunking', st.config.chunking) +
       cfg('Compression', st.config.compression) +
       cfg('Top-K', st.config.topK) +
@@ -258,6 +258,18 @@ function card(k, v, s) {
          (s ? '<div class="s">' + s + '</div>' : '') + '</div>';
 }
 function cfg(k, v) { return '<div>' + esc(k) + ': <b>' + v + '</b></div>'; }
+/* Issue #53: show the RESOLVED model (what the index embeds with) when
+   embedding.model is auto, plus why; explicit ids show as-is. */
+function embeddingLabel(c) {
+  if (c.embeddingModel && c.embeddingModel !== 'auto') {
+    return esc(c.embeddingModel) + ' <span class="muted">(from config)</span>';
+  }
+  if (c.embeddingResolved) {
+    var why = c.embeddingReason ? 'auto: ' + esc(c.embeddingReason) + ' project' : 'auto';
+    return esc(c.embeddingResolved) + ' <span class="muted">(' + why + ')</span>';
+  }
+  return 'auto <span class="muted">(not indexed yet)</span>';
+}
 
 /* ── files ────────────────────────────────────────────────────────── */
 var FILES_PAGE = 500;

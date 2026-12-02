@@ -6,8 +6,10 @@
  * refresh must never trigger a model download). Dollar estimates use the
  * static/cached pricing table only — resolvePricing(config, false).
  */
+import path from "node:path";
 import type { ContextEngine } from "../engine.js";
 import { resolvePricing } from "../pricing.js";
+import { Manifest } from "../indexer/manifest.js";
 
 export interface ExtDashboardState {
 	/** True while a background (auto/watcher) index run is in flight. */
@@ -28,6 +30,13 @@ export function statusPayload(eng: ContextEngine, ext: ExtDashboardState) {
 	}
 	const saved = num(stats.rawTokens - stats.servedTokens);
 	const fullSaved = num(stats.fullFileTokens - stats.servedTokens);
+	// Issue #53: what the index ACTUALLY embeds with, read from the manifest
+	// (pure JSON read — a dashboard refresh must never init the embedder).
+	// Resolved = the model the last run used; reason = explicit config or the
+	// persisted project-profile verdict.
+	const manifest = new Manifest(path.join(eng.storageBase, "manifest.json"));
+	const embeddingReason =
+		eng.config.embeddingModel !== "auto" ? "config" : (manifest.embeddingProfile?.kind ?? null);
 	return {
 		project: eng.projectName,
 		projectDir: eng.projectDir,
@@ -38,6 +47,8 @@ export function statusPayload(eng: ContextEngine, ext: ExtDashboardState) {
 		indexing: ext.indexing,
 		config: {
 			embeddingModel: eng.config.embeddingModel,
+			embeddingResolved: manifest.embeddingModel,
+			embeddingReason,
 			topK: eng.config.retrievalTopK,
 			rerank: eng.config.retrievalRerank,
 			chunking: eng.config.indexerChunking,

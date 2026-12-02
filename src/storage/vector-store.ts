@@ -262,31 +262,36 @@ export class VectorStore {
 
 deleteByFiles(filePaths: string[]): void {
 	if (filePaths.length === 0) return;
-	const placeholders = filePaths.map(() => "?").join(",");
 	// Only touch the vec table when it exists: on a virgin index there is no
 	// chunks_vec yet and prepare() would throw.
 	const hasVec = this.vecTableExists();
-	const rowidsOf = this.db.prepare(`SELECT rowid FROM chunks WHERE file_path IN (${placeholders})`);
-	const delComp = this.db.prepare(
-		`DELETE FROM chunk_compressions WHERE chunk_id IN (SELECT id FROM chunks WHERE file_path IN (${placeholders}))`,
-	);
-	const delChunks = this.db.prepare(`DELETE FROM chunks WHERE file_path IN (${placeholders})`);
 	const run = immediateTransaction(this.db, (batches: string[][]) => {
 		for (const batch of batches) {
+			// Prepared PER BATCH. These statements used to be prepared once, with a
+			// placeholder for every path, and then run once per batch of 500: with
+			// more than one batch SQLite rejected every batch but the last ("Too few
+			// parameter values were provided"). Nothing deleted more than 500 paths
+			// in one call until a new default-ignore rule pruned 4,827 files at once,
+			// which then failed the whole run at the prune step.
+			const placeholders = batch.map(() => "?").join(",");
 			// Collect the rowids first, then delete by an inlined literal list:
 			// each value is a rowid seek on vec0, where `rowid IN (subquery)`
 			// scans every stored vector. Inlined, not bound: a JS number binds
 			// as REAL and vec0 rejects it.
 			if (hasVec) {
-				const rids = (rowidsOf.all(...batch) as { rowid: number }[]).map((r) => Number(r.rowid));
+				const rids = (
+					this.db.prepare(`SELECT rowid FROM chunks WHERE file_path IN (${placeholders})`).all(...batch) as { rowid: number }[]
+				).map((r) => Number(r.rowid));
 				if (rids.length > 0 && rids.every((r) => Number.isSafeInteger(r))) {
 					for (const group of batchedParams(rids)) {
 						this.db.prepare(`DELETE FROM chunks_vec WHERE rowid IN (${group.join(",")})`).run();
 					}
 				}
 			}
-			delComp.run(...batch);
-			delChunks.run(...batch);
+			this.db
+				.prepare(`DELETE FROM chunk_compressions WHERE chunk_id IN (SELECT id FROM chunks WHERE file_path IN (${placeholders}))`)
+				.run(...batch);
+			this.db.prepare(`DELETE FROM chunks WHERE file_path IN (${placeholders})`).run(...batch);
 		}
 	});
 	run([...batchedParams(filePaths)]);

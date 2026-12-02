@@ -2,6 +2,19 @@
 
 All notable changes to `pi-context-engine`. Versions are tag-driven: pushing `vX.Y.Z` triggers CI to publish with OIDC + provenance (see `docs/PUBLISHING.md`). Date format: YYYY-MM-DD.
 
+## Unreleased
+
+### Fixed
+
+- **The auto embedding-model profile under-counted code for every language the
+  chunker has no tree-sitter grammar for (issue #56).** `classifyRelPath` keyed
+  "code" on `isAstLanguage`, which only covers the ~10 shipped grammars, so
+  `.al`, `.rb`, `.sh`, `.swift`, `.kt`, `.vue`, `.svelte`, `.sql`, `.cs` … counted
+  as neither code nor prose. Now any extension `LANGUAGE_MAP` knows that is not
+  a data/config format (`.json`, `.yaml`, `.toml`, `.xml`, `.proto`) is code.
+  `.al` is also added to `LANGUAGE_MAP` (language label `al`). Projects whose
+  verdict flips re-embed on the next run via the normal model-identity gate.
+
 ## 0.14.0 - 2026-12-02
 
 ### Added

@@ -12,7 +12,7 @@
 import path from "node:path";
 import type { Config } from "../config.js";
 import { DEFAULT_CODE_MODEL, DEFAULT_LOCAL_MODEL, DEFAULT_PROSE_MODEL } from "./embedder.js";
-import { languageForExtension } from "./languages.js";
+import { DATA_EXTENSIONS, LANGUAGE_MAP, languageForExtension } from "./languages.js";
 import { isAstLanguage } from "./chunker.js";
 import { isProseLanguage } from "./prose-chunker.js";
 
@@ -42,15 +42,19 @@ export interface ResolvedLocalModel {
 }
 
 /**
- * Classify one project-relative path by the pipeline's own notion of code
- * vs prose: the extension → LANGUAGE_MAP → isAstLanguage/isProseLanguage
- * chain. Files that are neither (json, yaml, …) count toward neither bucket
- * but stay in the ratio denominator — they are still indexed files.
+ * Classify one project-relative path for the auto embedding-model profile.
+ * Code = any extension LANGUAGE_MAP knows that is not a data format (issue
+ * #56: this deliberately does NOT depend on `isAstLanguage`, which only
+ * covers the grammars the chunker ships). Prose = markdown or unmapped
+ * (plaintext). Data/config formats count toward neither bucket but stay in
+ * the ratio denominator — they are still indexed files.
  */
 export function classifyRelPath(relPath: string): "code" | "prose" | "other" {
-	const language = languageForExtension(path.extname(relPath));
-	if (isAstLanguage(language)) return "code";
+	const ext = path.extname(relPath).toLowerCase();
+	const language = languageForExtension(ext);
 	if (isProseLanguage(language)) return "prose";
+	if (DATA_EXTENSIONS.has(ext)) return "other";
+	if (isAstLanguage(language) || ext in LANGUAGE_MAP) return "code";
 	return "other";
 }
 

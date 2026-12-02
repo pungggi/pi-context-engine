@@ -9,18 +9,20 @@
  * runtime upgrade did not cost anything elsewhere: every grammar still loads,
  * and the fault paths treat `.al` like any other AST file.
  */
-import { readFileSync } from "node:fs";
+import fs from "node:fs";
+import path from "node:path";
 import { createRequire } from "node:module";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { Chunker, isAstLanguage, isParserRuntimeFault, resolveGrammarPath, warmupLanguages } from "../src/indexer/chunker.js";
 import type { Chunk } from "../src/types.js";
 import { languageForExtension } from "../src/indexer/languages.js";
 import { ContextEngine } from "../src/engine.js";
+import { CURRENT_SCHEMA_VERSION } from "../src/indexer/manifest.js";
 import { defaultConfig, type Config } from "../src/config.js";
 import { LocalBackend } from "../src/storage/local-backend.js";
 import { makeFakeEmbedder, makeTempDir, rmrf, writeFiles } from "./helpers.js";
 
-const fixture = (name: string): string => readFileSync(new URL(`./fixtures/al/${name}`, import.meta.url), "utf8");
+const fixture = (name: string): string => fs.readFileSync(new URL(`./fixtures/al/${name}`, import.meta.url), "utf8");
 
 const TABLE = fixture("BonusHeader.Table.al");
 const CODEUNIT = fixture("BonusCalculator.Codeunit.al");
@@ -315,5 +317,95 @@ describe("indexing AL files after a tree-sitter runtime abort", () => {
 
 	it("does not mistake an ordinary AL chunking failure for a dead runtime", () => {
 		expect(isParserRuntimeFault(new Error("language al not warmed up — call await warmupLanguages() first"))).toBe(false);
+	});
+});
+
+describe("index migration v4 -> v5: AL files are re-chunked in place", () => {
+	// The manifest skips unchanged files by content hash, so a v4 index keeps
+	// the fallback chunks its `.al` files were indexed with until something
+	// forces them through the chunker again. Only they are forced: every other
+	// language chunks byte-identically under the new runtime.
+	const dirs: string[] = [];
+	const engines: ContextEngine[] = [];
+
+	afterAll(async () => {
+		await Promise.all(engines.map((engine) => engine.shutdown().catch(() => undefined)));
+		for (const dir of dirs) rmrf(dir);
+	});
+
+	async function harness(repo: Record<string, string>): Promise<{ engine: ContextEngine; storageRoot: string }> {
+		const projectDir = makeTempDir("pce-al-migrate-");
+		dirs.push(projectDir);
+		writeFiles(projectDir, repo);
+		const storageRoot = makeTempDir("pce-al-migrate-store-");
+		dirs.push(storageRoot);
+		const config: Config = { ...defaultConfig(), storagePath: storageRoot, indexerWatch: false };
+		const engine = new ContextEngine({ projectDir, config });
+		engines.push(engine);
+		const backend = new LocalBackend(engine.storageBase);
+		const embedder = makeFakeEmbedder();
+		const internals = engine as unknown as { backendInstance: LocalBackend | null; embedderInstance: unknown; injectedRuntime: unknown };
+		internals.backendInstance = backend;
+		internals.embedderInstance = embedder;
+		internals.injectedRuntime = { backend, embedder };
+		return { engine, storageRoot };
+	}
+
+	const manifestPath = (engine: ContextEngine): string => path.join(engine.storageBase, "manifest.json");
+	const manifestVersion = (engine: ContextEngine): number | undefined =>
+		(JSON.parse(fs.readFileSync(manifestPath(engine), "utf8")) as { __schema_version?: number }).__schema_version;
+	/** Rewind the on-disk manifest to v4: an index written before the AL grammar. */
+	const rewindToV4 = (engine: ContextEngine): void => {
+		const parsed = JSON.parse(fs.readFileSync(manifestPath(engine), "utf8")) as Record<string, unknown>;
+		fs.writeFileSync(manifestPath(engine), JSON.stringify({ ...parsed, __schema_version: 4 }));
+	};
+
+	const REPO: Record<string, string> = {
+		"src/a.al": EVERY_GRAMMAR["al"]!,
+		"src/b.al": 'table 50101 "B"\n{\n    procedure Q()\n    begin\n    end;\n}\n',
+		"src/keep.ts": "export function keep(): number {\n  return 1;\n}\n",
+		"docs/readme.md": "# Readme\n\nProse.\n",
+	};
+
+	it("purges and re-indexes only the .al files, then stamps v5", async () => {
+		const { engine } = await harness(REPO);
+		expect((await engine.reindex({})).indexed).toBe(4);
+		expect(manifestVersion(engine)).toBe(CURRENT_SCHEMA_VERSION);
+
+		rewindToV4(engine);
+		const logs: string[] = [];
+		const second = await engine.reindex({ onLog: (msg) => logs.push(msg) });
+		expect(second.errors).toEqual([]);
+		expect(logs.join("\n")).toMatch(/index format v4 → v5 — re-chunking 2 AL file\(s\) through the tree-sitter grammar/);
+		// Two AL files went through the chunker again; the TypeScript and the
+		// prose file were skipped by hash, not re-embedded.
+		expect(second.indexed).toBe(2);
+		expect(Object.keys(engine.backend.fileChunkCounts()).sort()).toEqual(["docs/readme.md", "src/a.al", "src/b.al", "src/keep.ts"]);
+		expect(manifestVersion(engine)).toBe(CURRENT_SCHEMA_VERSION);
+
+		// Settled: the next run finds nothing to do.
+		expect((await engine.reindex({})).indexed).toBe(0);
+	});
+
+	it("only stamps the version in a project without AL files", async () => {
+		const { engine } = await harness({ "src/keep.ts": REPO["src/keep.ts"]!, "docs/readme.md": REPO["docs/readme.md"]! });
+		await engine.reindex({});
+		rewindToV4(engine);
+		const logs: string[] = [];
+		const result = await engine.reindex({ onLog: (msg) => logs.push(msg) });
+		expect(result.indexed).toBe(0);
+		expect(logs.join("\n")).not.toMatch(/re-chunking/);
+		expect(manifestVersion(engine)).toBe(CURRENT_SCHEMA_VERSION);
+	});
+
+	it("turns a targeted run into a whole-project walk so every purged AL file comes back", async () => {
+		const { engine } = await harness(REPO);
+		await engine.reindex({});
+		rewindToV4(engine);
+		const logs: string[] = [];
+		const result = await engine.reindex({ targetPath: "src/keep.ts", onLog: (msg) => logs.push(msg) });
+		expect(logs.join("\n")).toMatch(/escalating targeted run to a full walk for the AL re-chunk/);
+		expect(result.indexed).toBe(2);
+		expect(Object.keys(engine.backend.fileChunkCounts()).sort()).toEqual(["docs/readme.md", "src/a.al", "src/b.al", "src/keep.ts"]);
 	});
 });

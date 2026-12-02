@@ -7,13 +7,25 @@ import { atomicWriteText } from "../utils.js";
 import type { ProjectProfile } from "./model-resolver.js";
 
 /**
- * v4 (2026-10-25): prose files chunk into heading/paragraph sections instead
- * of one whole-file chunk (docs/RESEARCH-COMPETITORS.md §4). The bump makes
- * already-indexed Markdown/notes re-chunk: the manifest skips files by
- * content hash, so without a format change unchanged prose would never be
- * re-segmented. The reset wipes index stores (not memory) and rebuilds.
+ * v5 (2026-12-02): `.al` files chunk through the tree-sitter AL grammar
+ * (issue #56) instead of the whole-file fallback. The manifest skips files by
+ * content hash, so already-indexed AL files would keep their fallback chunks
+ * forever. Unlike v4 this is NOT a store wipe: only AL files are purged and
+ * re-indexed (`alRechunkNeeded`), because every other language's chunks are
+ * byte-identical under the new runtime and re-embedding them would cost a
+ * full rebuild for nothing.
  */
-export const CURRENT_SCHEMA_VERSION = 4;
+export const CURRENT_SCHEMA_VERSION = 5;
+
+/**
+ * Oldest manifest version that migrates in place. v4 → v5 re-chunks AL files
+ * only; anything older (or newer: a future format) wipes the stores.
+ */
+const MIN_IN_PLACE_SCHEMA_VERSION = 4;
+
+/** Version that introduced AST chunking for AL; manifests written before it
+ * carry fallback chunks for `.al` files. */
+const AL_GRAMMAR_SCHEMA_VERSION = 5;
 
 interface ManifestData {
 	__schema_version?: number;
@@ -59,6 +71,7 @@ export class Manifest {
 	/** Set when an existing manifest was unreadable or not in the recognized
 	 * format — the pipeline wipes the index stores so no stale rows survive. */
 	private storeResetNeeded = false;
+	private alRechunk = false;
 	private lastGitShaValue: string | null = null;
 	private embeddingDimValue: number | null = null;
 	private embeddingModelValue: string | null = null;
@@ -103,13 +116,27 @@ export class Manifest {
 			// corrupt JSON — falls through to the reset below
 		}
 		if (!recognized) this.schemaVersionValue = 0;
-		this.storeResetNeeded = !recognized || this.schemaVersionValue !== CURRENT_SCHEMA_VERSION;
+		this.storeResetNeeded =
+			!recognized ||
+			this.schemaVersionValue < MIN_IN_PLACE_SCHEMA_VERSION ||
+			this.schemaVersionValue > CURRENT_SCHEMA_VERSION;
+		this.alRechunk = recognized && this.schemaVersionValue >= MIN_IN_PLACE_SCHEMA_VERSION && this.schemaVersionValue < AL_GRAMMAR_SCHEMA_VERSION;
 	}
 
 	/** True when the on-disk manifest was unusable/foreign and the index stores
 	 * must be wiped before this run repopulates them. */
 	get needsStoreReset(): boolean {
 		return this.storeResetNeeded;
+	}
+
+	/**
+	 * True for a v4 manifest: its `.al` entries were indexed with fallback
+	 * chunks and must be purged and re-indexed (in place, no store wipe) so
+	 * they get AST chunks. The pipeline deletes their rows and manifest entries;
+	 * the next save writes the current version.
+	 */
+	get alRechunkNeeded(): boolean {
+		return this.alRechunk;
 	}
 
 	get lastGitSha(): string | null {

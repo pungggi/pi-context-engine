@@ -1,0 +1,4 @@
+# Vendored grammar binaries: never line-ending-converted, never diffed as text.
+*.wasm binary
+# Shell scripts run under bash on CI runners and Git Bash: a CRLF checkout breaks them.
+*.sh text eol=lf

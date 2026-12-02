@@ -25,6 +25,49 @@ All notable changes to `pi-context-engine`. Versions are tag-driven: pushing `vX
     its vector count.
   - **Ollama** is unchanged: a single-model backend ignores partitions and logs it.
   - No new dependency: globs use a small built-in `**`/`*`/`?` matcher.
+- **AL (Microsoft Dynamics 365 Business Central) is AST-chunked (issue #56,
+  part B).** `.al` files now chunk like TypeScript: one class chunk per object
+  (table, page, codeunit, report, extension, interface, permissionset, …) and
+  one function chunk per procedure or trigger, named `Object.Procedure`, so a
+  query about `OnRun` or `Calculate` lands on the procedure with its object as
+  the parent context. `using` directives and `implements` clauses feed the
+  import list. The grammar is
+  [tree-sitter-al](https://github.com/SShadowS/tree-sitter-al) v5.4.0 (MIT),
+  built from a pinned commit in the `build-al-wasm` workflow and vendored
+  under `src/indexer/grammars/` (its README has the provenance and the
+  rebuild steps).
+
+### Changed
+
+- **web-tree-sitter ^0.22.6 → ^0.25.10.** The AL grammar is ABI 15, which the
+  0.22 runtime cannot load. Chunk output for the nine existing languages is
+  unchanged: for one sample per grammar in both chunking modes, every chunk
+  id, span, unit, import and raw specifier is byte-identical before and after
+  the upgrade (`scripts/al-grammar/dump-chunks.mts`). The chunker loader
+  follows the new API (named `Parser`/`Language` exports, top-level
+  `Language.load()`, a `parse()` that may return null, null-safe children);
+  the self-heal for a poisoned require cache, the tree release discipline and
+  the runtime-fault detection are kept.
+- **Grammars resolve vendored-first.** `resolveGrammarPath()` loads
+  `src/indexer/grammars/<stem>.wasm` when we ship one, else
+  `tree-sitter-wasms`. The vendored directory is looked up from the package
+  root, so one copy serves `src/` under jiti and `dist/` in the CLI and index
+  worker, with no build copy step.
+- **Only named syntax nodes are classified as functions or classes.** AL has
+  an anonymous `procedure` keyword leaf whose type name equals the rule;
+  anonymous nodes are keyword and punctuation text and never a definition.
+
+### Upgrade note
+
+- **Index format v5 re-chunks `.al` files in place.** The manifest skips
+  unchanged files by content hash, so `.al` files indexed before the grammar
+  existed would have kept their fallback chunks forever. On the first run
+  after upgrading, those files (and only those) are purged and re-indexed
+  with AST chunks; other languages are not re-embedded, and a project without
+  `.al` files only gets its version stamp. Formats older than v4 still trigger
+  the full store rebuild they always did. A targeted run that hits the
+  migration becomes a whole-project walk so every purged file comes back in
+  the same run.
 
 ### Fixed
 

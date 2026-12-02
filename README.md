@@ -158,9 +158,9 @@ unchanged repo took 237 ms.
 - **Resume after interruption**: the manifest checkpoints completed batches,
   starting with the first batch and then at most once every five seconds. An
   interrupted build can skip completed files instead of starting from zero.
-  Migration runs (schema reset, embedding-dimension change) are exempt: their
-  manifest stays untouched on disk until the run completes, so an interrupted
-  migration resumes cleanly instead of stranding stale rows.
+  Migration runs (schema reset, embedding-dimension change, AL re-chunk) are
+  exempt: their manifest stays untouched on disk until the run completes, so
+  an interrupted migration resumes cleanly instead of stranding stale rows.
 - **Multi-session safe**: several pi sessions on one project share one index
   without "database is locked" errors. Write transactions start `BEGIN
   IMMEDIATE`, so concurrent writers queue instead of failing, and a
@@ -356,8 +356,8 @@ content actually is:
 - The 40% threshold is configurable (`embedding.code_ratio`, 0..1).
 
 "Code" means any source extension the indexer knows, **whether or not the
-chunker has a tree-sitter grammar for it**: `.al` (Business Central), `.rb`,
-`.sh`, `.swift`, `.kt`, `.vue`, `.cs` … all count. Data/config formats
+chunker has a tree-sitter grammar for it**: `.rb`, `.sh`, `.swift`, `.kt`,
+`.vue`, `.cs` … all count. Data/config formats
 (`.json`, `.yaml`, `.toml`, `.xml`, `.proto`) count toward neither bucket but
 stay in the ratio denominator. Only Markdown and unknown/extensionless files
 are prose.
@@ -576,7 +576,23 @@ there is nothing for a cross-site request to trigger.
 ## Supported languages
 
 **AST chunking** (tree-sitter): Python, JavaScript, TypeScript, TSX, PHP, Go,
-Rust, Java, C#.
+Rust, Java, C#, AL.
+
+Every language chunks the same way: one class chunk per type or object, one
+function chunk per function, method or procedure (named `Object.Procedure`
+inside a type), and a module chunk for what surrounds them. Why that matters:
+a query about `OnRun` or `Calculate` lands on the procedure itself, with its
+object as the parent context, in AL exactly as in TypeScript.
+
+- **AL** (Microsoft Dynamics 365 Business Central, `.al`): tables, pages,
+  codeunits, reports, extensions, interfaces and the other object kinds are the
+  classes; procedures, triggers and interface procedures are the functions.
+  The grammar is vendored (`src/indexer/grammars/`), because it targets a newer
+  tree-sitter ABI than the bundled grammars; its provenance and rebuild steps
+  are in `src/indexer/grammars/README.md`.
+- **Adding a grammar** that exists in `tree-sitter-wasms` is one entry in
+  `WASM_BY_LANGUAGE` plus its node types; one that does not is vendored the
+  same way as AL.
 
 **Prose chunking** (heading/paragraph sections): Markdown splits at ATX
 headings with the heading path carried as chunk context, and gains a
@@ -626,6 +642,9 @@ npx tsx scripts/smoke-dashboard.mts  # boot the dashboard, probe every route, wr
   elara-labs (Fazle Elahee, Raj): the retrieval design, thresholds and heuristics.
 - [sqlite-vec](https://github.com/asg017/sqlite-vec), [tree-sitter](https://tree-sitter.github.io/),
   [transformers.js](https://github.com/huggingface/transformers.js), and [Ollama](https://ollama.com/).
+- [tree-sitter-al](https://github.com/SShadowS/tree-sitter-al) by Torben Leth
+  (SShadowS): the AL grammar, vendored under MIT (see
+  `src/indexer/grammars/README.md`).
 
 ## License
 

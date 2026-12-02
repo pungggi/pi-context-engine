@@ -2,6 +2,50 @@
 
 All notable changes to `pi-context-engine`. Versions are tag-driven: pushing `vX.Y.Z` triggers CI to publish with OIDC + provenance (see `docs/PUBLISHING.md`). Date format: YYYY-MM-DD.
 
+## Unreleased
+
+### Added
+
+- **Project-aware local embedding model (`embedding.model: auto`, new default,
+  issue #53).** On the first index of a project, the file mix (classified with
+  the indexer's own `isAstLanguage`/`isProseLanguage` notion) picks the model:
+  the code-trained `michaelfeil/jina-embeddings-v2-base-code` when code files
+  are ≥ 40% of indexed files, otherwise the prose-tuned
+  `Xenova/bge-small-en-v1.5`. New keys: `embedding.code_model`,
+  `embedding.prose_model`, `embedding.code_ratio` (0..1, default 0.4).
+  Explicit `embedding.model` always wins; the legacy value `local` keeps
+  meaning `Xenova/all-MiniLM-L6-v2`. The Ollama path is unchanged: a
+  reachable Ollama still wins auto-detect.
+- **The project profile (code/prose counts, ratio, verdict) persists in
+  `manifest.json`** and is recomputed on every full walk, so a project that
+  changes kind flips the model on its next run. The model is resolved by ONE
+  function (`resolveLocalModel`) used by BOTH the query side
+  (`engine.getEmbedder`) and the index side (pipeline `ensureEmbedder`), fed
+  the same persisted profile — they cannot disagree.
+- **`bge-small-en-v1.5` query instruction** ("Represent this sentence for
+  searching relevant passages: ", per the model card) is prepended to QUERIES
+  only, never to indexed text. MiniLM and jina need none.
+- **Dashboard and `/context-warmup` show the resolved model and why**
+  (config vs project kind). The dashboard reads it from the manifest — no
+  embedder init on refresh.
+
+### Fixed
+
+- **A same-dimension model swap no longer leaves a mixed-model index.**
+  `pipeline.ts` forced a full reindex only when the embedding DIMENSION
+  changed, but `all-MiniLM-L6-v2`, `gte-small` and `bge-small-en-v1.5` are all
+  384-dim: switching between them left the previous model's vectors in
+  `vectors.db` for unchanged files (content hash matches → file skipped)
+  while `EmbeddingCache`, salted by `backend:model`, correctly missed —
+  silently degraded retrieval. The manifest now records `embedding_model`
+  (plus per-file `file_models`, groundwork for per-model vector partitions),
+  and a model change takes the same migration path as a dim change: full
+  reindex. Legacy manifests without a model are read as the per-backend
+  default, so they only migrate when the model actually differs.
+- **A model change detected during a targeted (subtree) run wipes the
+  siblings' rows** instead of leaving their old-model vectors searchable
+  until the next full run — empty beats mixed.
+
 ## 0.13.3 - 2026-12-02
 
 ### Fixed

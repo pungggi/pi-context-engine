@@ -243,7 +243,8 @@ Workflow:
 ### Model warmup
 
 - **`/context-warmup`** downloads the embedding model up front, no project or
-  index needed. With `retrieval.rerank: local` it also fetches the reranker
+  index needed. It also reports which local model `auto` resolves to and why
+  (config override vs project kind). With `retrieval.rerank: local` it also fetches the reranker
   model; with Ollama as the backend it forces the model pull through the same
   command.
 - **Why it matters**: the embedder initializes lazily, only when a run has
@@ -309,13 +310,20 @@ the session ends.
 ## Requirements
 
 - **Node 22+** on macOS, Linux or Windows.
-- **Embeddings**: Ollama at `localhost:11434`, or nothing (the local ONNX model
-  downloads once, ~25 MB).
+- **Embeddings**: Ollama at `localhost:11434`, or nothing (the local ONNX
+  model downloads once; ~130 MB for prose projects, ~612 MB for code
+  projects under the auto default).
 - **Optional Ollama model**: `nomic-embed-text` is pulled automatically on first use.
 
 No Python. No build tools. No API key.
 
 ### Embedding model choice (measured, not claimed)
+
+The default is **auto**: on the first index of a project, the file mix
+classifies it as code-heavy or prose-heavy (using the indexer's own notion
+of code vs prose files), and the matching model below is picked — see issue
+#53. An explicit `embedding.model` always wins, and the legacy value `local`
+keeps meaning `Xenova/all-MiniLM-L6-v2`.
 
 Evaluated on this package's own 76-query suite (`npm run eval -- --local`, same
 code state, CPU only). The suite has since grown to 89 queries with prose
@@ -324,22 +332,44 @@ reproduce it on the current suite:
 
 | local model | R@5 | R@10 | nDCG@10 | distraction@10 | served tokens | p50/p95 |
 |---|---|---|---|---|---|---|
-| `Xenova/all-MiniLM-L6-v2` (default, ~25 MB) | 0.752 | 0.827 | 0.744 | 0.713 | 702 | 28/33 ms |
-| `michaelfeil/jina-embeddings-v2-base-code` (recommended for code) | **0.798** | **0.899** | **0.813** | **0.640** | 654 | 55/61 ms |
+| `Xenova/all-MiniLM-L6-v2` (legacy `local`, ~25 MB) | 0.752 | 0.827 | 0.744 | 0.713 | 702 | 28/33 ms |
+| `Xenova/bge-small-en-v1.5` (auto pick for prose, ~130 MB) | — | — | — | — | — | ~MiniLM |
+| `michaelfeil/jina-embeddings-v2-base-code` (auto pick for code) | **0.798** | **0.899** | **0.813** | **0.640** | 654 | 55/61 ms |
 
-Why the split default: the code-trained model wins every quality metric on
+bge-small-en-v1.5 has no run on this repo's eval yet (dash above): it is
+picked for prose on its MTEB-EN standing (62.1 vs MiniLM ~56), same 384 dims,
+MIT license, ~MiniLM latency class and transformers.js compatibility. Re-run
+`npm run eval -- --local` on a docs-heavy corpus to fill the row in.
+
+Why the split: the code-trained model wins every quality metric on
 this codebase (natural-language queries most of all: R@10 0.433 → 0.700) at
-~2× CPU latency and a larger first download. Keep MiniLM as the default for
-fast general use; point code-heavy projects at the jina model:
+~2× CPU latency and a larger first download. bge-small wins on prose/docs at
+the same latency class as MiniLM. So auto gives each project the model its
+content actually is:
+
+- **Code projects** (code files ≥ 40% of indexed files) get the jina model.
+- **Prose projects** get bge-small-en-v1.5.
+- The 40% threshold is configurable (`embedding.code_ratio`, 0..1).
+
+bge-small-en-v1.5 retrieves best with a query-side instruction
+("Represent this sentence for searching relevant passages: "). The engine
+prepends it to queries only — never to indexed text — so no setup is needed.
 
 ```yaml
 embedding:
-  model: michaelfeil/jina-embeddings-v2-base-code
+  model: auto                  # default: pick by project file mix
+  code_model: michaelfeil/jina-embeddings-v2-base-code
+  prose_model: Xenova/bge-small-en-v1.5
+  code_ratio: 0.4              # code files at/above this share pick the code model
+  # model: local              # legacy alias for Xenova/all-MiniLM-L6-v2
+  # model: Xenova/gte-small   # any explicit id wins over auto
 ```
 
 Long inputs are pre-truncated to ~2000 chars per embedding so long-context
-models cannot OOM the CPU runtime, and changing the model (dimension change)
-forces a full reindex automatically.
+models cannot OOM the CPU runtime, and changing the model (identity or
+dimension change — same-dim swaps included) forces a full reindex
+automatically. The Ollama backend is untouched: when Ollama is reachable and
+nothing was forced, auto-detect still picks it.
 
 ## Configuration
 
@@ -376,7 +406,10 @@ compression:
   ollama_url: http://localhost:11434
   query_aware: true      # keep query-relevant lines when truncating
 embedding:
-  model: local           # or a specific transformers.js model id
+  model: auto           # auto (default: pick by project file mix) | local (legacy alias for all-MiniLM-L6-v2) | a transformers.js model id
+  prose_model: Xenova/bge-small-en-v1.5   # auto pick for prose-heavy projects
+  code_model: michaelfeil/jina-embeddings-v2-base-code   # auto pick for code-heavy projects
+  code_ratio: 0.4        # code-file share at/above which auto picks the code model (0..1)
   ollama_model: nomic-embed-text
 indexer:
   redact_secrets: true

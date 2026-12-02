@@ -325,6 +325,10 @@ of code vs prose files), and the matching model below is picked — see issue
 #53. An explicit `embedding.model` always wins, and the legacy value `local`
 keeps meaning `Xenova/all-MiniLM-L6-v2`.
 
+Upgrading from the old `local` default? The first indexing run after the
+upgrade re-embeds the whole project once (auto picks a different model for
+most projects); set `embedding.model: local` to stay on MiniLM and skip it.
+
 Evaluated on this package's own 76-query suite (`npm run eval -- --local`, same
 code state, CPU only). The suite has since grown to 89 queries with prose
 section chunking; the table is the original model A/B, re-run the eval to

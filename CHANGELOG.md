@@ -46,6 +46,19 @@ All notable changes to `pi-context-engine`. Versions are tag-driven: pushing `vX
   siblings' rows** instead of leaving their old-model vectors searchable
   until the next full run — empty beats mixed.
 
+### Upgrade note
+
+- **Every existing index re-embeds once after this upgrade.** All indexes
+  built before it were embedded with `Xenova/all-MiniLM-L6-v2` under the
+  old default `local`. The new default `auto` resolves to
+  `bge-small-en-v1.5` for prose projects, so the model-identity gate fires
+  on the FIRST indexing run after upgrading: one full reindex of each
+  project, plus a one-time model download (~130 MB for prose projects,
+  ~612 MB for code projects that switch to the jina model).
+- **To opt out**: set `embedding.model: local` in
+  `~/.pi-context-engine/config.yaml` to stay on MiniLM and skip the
+  migration entirely.
+
 ## 0.13.3 - 2026-12-02
 
 ### Fixed

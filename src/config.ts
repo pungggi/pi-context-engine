@@ -82,6 +82,17 @@ export function defaultEmbedThreads(): number {
  */
 export const ROOT_ONLY_IGNORE: string[] = ["storage", "logs", "tmp", "temp", "env"];
 
+/**
+ * Issue #55: one per-folder embedding partition. `glob` is matched against
+ * the project-relative posix path (for example `tools/` followed by a
+ * double-star, or a double-star before `*.py`).
+ */
+export interface EmbeddingPartition {
+	glob: string;
+	/** Concrete transformers.js model id for files under this partition. */
+	model: string;
+}
+
 export interface Config {
 	compressionLevel: "minimal" | "standard" | "full";
 	compressionModel: string;
@@ -98,6 +109,14 @@ export interface Config {
 	embeddingCodeModel: string;
 	/** Code-file share at/above which "auto" picks the code model (0..1). */
 	embeddingCodeRatio: number;
+	/**
+	 * Issue #55: opt-in per-folder embedding partitions. Files whose
+	 * project-relative path matches a glob (first match wins) are embedded
+	 * with that partition's model; everything else uses the default model.
+	 * Empty by default, which keeps behaviour identical to a single-model
+	 * index.
+	 */
+	embeddingPartitions: EmbeddingPartition[];
 	ollamaEmbedModel: string;
 	/**
 	 * Inject the query-formulation guidance section into the system prompt
@@ -173,6 +192,7 @@ export function defaultConfig(): Config {
 		embeddingProseModel: DEFAULT_PROSE_MODEL,
 		embeddingCodeModel: DEFAULT_CODE_MODEL,
 		embeddingCodeRatio: DEFAULT_CODE_RATIO,
+		embeddingPartitions: [],
 		ollamaEmbedModel: "nomic-embed-text",
 		guidanceEnabled: true,
 		retrievalConfidenceThreshold: 0.2,
@@ -216,6 +236,7 @@ const MAPPING: Record<string, keyof Config> = {
 	"embedding.prose_model": "embeddingProseModel",
 	"embedding.code_model": "embeddingCodeModel",
 	"embedding.code_ratio": "embeddingCodeRatio",
+	"embedding.partitions": "embeddingPartitions",
 	"embedding.ollama_model": "ollamaEmbedModel",
 	"retrieval.confidence_threshold": "retrievalConfidenceThreshold",
 	"retrieval.top_k": "retrievalTopK",
@@ -295,6 +316,26 @@ function applyDict(config: Config, data: any): void {
 				throw new Error(`config ${dotted} must be a number between 0 and 1`);
 			}
 			config.embeddingCodeRatio = value;
+		} else if (attr === "embeddingPartitions") {
+			if (!Array.isArray(value)) {
+				throw new Error(`config embedding.partitions must be a list, got ${typeof value}`);
+			}
+			const partitions: EmbeddingPartition[] = [];
+			value.forEach((item: unknown, i: number) => {
+				const dotted = `embedding.partitions[${i}]`;
+				if (!item || typeof item !== "object" || Array.isArray(item)) {
+					throw new Error(`config ${dotted} must be an object with glob and model`);
+				}
+				const { glob, model } = item as Record<string, unknown>;
+				if (typeof glob !== "string" || glob.trim() === "") {
+					throw new Error(`config ${dotted}.glob must be a non-empty string`);
+				}
+				if (typeof model !== "string" || model.trim() === "") {
+					throw new Error(`config ${dotted}.model must be a non-empty string`);
+				}
+				partitions.push({ glob: glob.trim(), model: model.trim() });
+			});
+			config.embeddingPartitions = partitions;
 		} else if (attr === "embeddingModel" || attr === "embeddingProseModel" || attr === "embeddingCodeModel" || attr === "ollamaEmbedModel") {
 			if (typeof value !== "string" || value.trim() === "") {
 				throw new Error(`config ${dotted} must be a non-empty string`);

@@ -382,6 +382,60 @@ dimension change — same-dim swaps included) forces a full reindex
 automatically. The Ollama backend is untouched: when Ollama is reachable and
 nothing was forced, auto-detect still picks it.
 
+#### Per-folder partitions (opt-in)
+
+Mixed repos get one model for everything: `embedding.model: auto` picks a
+single model from the project's overall file mix. A repo that is mostly an
+app but carries a large docs site (or a real `tools/` tree) therefore embeds
+both halves with the model that suits the *majority*. Partitions fix that by
+letting config say "this subtree is code" (or prose), without touching the
+rest of the project.
+
+```yaml
+embedding:
+  model: auto                  # default partition (unchanged)
+  partitions:                  # opt-in; order matters, first match wins
+    - glob: "tools/**"
+      model: michaelfeil/jina-embeddings-v2-base-code
+    - glob: "src/**/*.py"
+      model: michaelfeil/jina-embeddings-v2-base-code
+```
+
+How it resolves:
+
+- **First match wins.** Each file's project-relative path is tested against
+  the globs in order; the first hit decides its model.
+- **No match means default.** Files matching no glob keep the default model.
+- **Tables are per model, not per glob.** The two globs above share one vector
+  table because they name the same model.
+- **Glob syntax** is the small, predictable subset `**` (any number of
+  folders, including none), `*` (within one name) and `?` (one character). A
+  glob containing `/` is anchored at the project root; one without (`*.py`)
+  matches at any depth, like gitignore.
+
+What it costs and what it does not:
+
+- **Indexing: each file is embedded exactly once.** There is no second pass.
+  A file is (re-)embedded only when its content changed or when the model it
+  resolves to changed. Adding or removing a partition therefore re-embeds
+  *only the matching files*, never the whole project.
+- **Query cost is the sum of the active partitions.** Every search embeds the
+  query once per non-empty partition and merges the ranked lists. With the two
+  models above that is roughly 28 ms + 55 ms per query on CPU.
+- **Empty partitions are free.** A configured partition with nothing indexed
+  yet adds no query and no model load.
+- **Both models download once per machine**, on first use (or via
+  `/context-warmup`, which now lists every loaded partition model).
+
+Storage stays compatible: the default partition keeps the existing
+`chunks_vec` table, so a project without partitions migrates nothing. Each
+extra model gets its own `chunks_vec_p_<id>` table with its own dimension,
+linked to the same chunk rows. Removing a partition from config re-embeds the
+files back into the default table on the next run.
+
+The Ollama backend is unchanged: it serves a single model, so partitions are
+ignored and the index run says so in its log.
+
 ## Configuration
 
 Zero config by default. Values come from up to three files, each one
@@ -421,6 +475,7 @@ embedding:
   prose_model: Xenova/bge-small-en-v1.5   # auto pick for prose-heavy projects
   code_model: michaelfeil/jina-embeddings-v2-base-code   # auto pick for code-heavy projects
   code_ratio: 0.4        # code-file share at/above which auto picks the code model (0..1)
+  partitions: []         # opt-in per-folder models, e.g. [{ glob: "tools/**", model: <transformers.js id> }] — see Embedding model choice
   ollama_model: nomic-embed-text
 indexer:
   redact_secrets: true

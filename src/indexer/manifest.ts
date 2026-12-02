@@ -149,6 +149,11 @@ export class Manifest {
 	fileModel(filePath: string): string | undefined {
 		return this.fileModels[filePath];
 	}
+	/** Issue #55: read-only view of every per-file model (query side loads
+	 * one embedder per distinct value). Empty string = "unknown, re-embed". */
+	get fileModelsReadonly(): Readonly<Record<string, string>> {
+		return this.fileModels;
+	}
 	setFileModel(filePath: string, model: string): void {
 		this.fileModels[filePath] = model;
 	}

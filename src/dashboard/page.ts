@@ -245,6 +245,7 @@ function renderOverview(st) {
     '</div>' +
     '<div class="panel"><h2>Configuration</h2><div class="cfg-list">' +
       cfg('Embedding', embeddingLabel(st.config)) +
+      partitionsHtml(st.config) +
       cfg('Chunking', st.config.chunking) +
       cfg('Compression', st.config.compression) +
       cfg('Top-K', st.config.topK) +
@@ -269,6 +270,20 @@ function embeddingLabel(c) {
     return esc(c.embeddingResolved) + ' <span class="muted">(' + why + ')</span>';
   }
   return 'auto <span class="muted">(not indexed yet)</span>';
+}
+/* Issue #55: one row per extra embedding partition (model, vector count,
+   file count). Hidden when none exist, so a single-model index looks
+   exactly as before. */
+function partitionsHtml(c) {
+  var ps = c.embeddingPartitions || [];
+  if (!ps.length) return '';
+  var rows = ps.map(function(p) {
+    var name = esc(p.model);
+    var detail = fmt(p.vectors) + ' vectors · ' + fmt(p.files) + ' files';
+    return '<div class="part"><span class="path" title="' + esc(p.table) + '">' + name +
+      '</span> <span class="muted">' + detail + '</span></div>';
+  }).join('');
+  return '<div class="k" style="margin-top:6px">Embedding partitions</div>' + rows;
 }
 
 /* ── files ────────────────────────────────────────────────────────── */

@@ -10,6 +10,7 @@ import path from "node:path";
 import type { ContextEngine } from "../engine.js";
 import { resolvePricing } from "../pricing.js";
 import { Manifest } from "../indexer/manifest.js";
+import { DEFAULT_VEC_TABLE, partitionTableName } from "../indexer/model-resolver.js";
 
 export interface ExtDashboardState {
 	/** True while a background (auto/watcher) index run is in flight. */
@@ -37,6 +38,29 @@ export function statusPayload(eng: ContextEngine, ext: ExtDashboardState) {
 	const manifest = new Manifest(path.join(eng.storageBase, "manifest.json"));
 	const embeddingReason =
 		eng.config.embeddingModel !== "auto" ? "config" : (manifest.embeddingProfile?.kind ?? null);
+	// Issue #55: partition models + vector counts, read from the manifest and
+	// the store (no embedder init). file_models tells which model each file
+	// used; the per-table COUNT says how many vectors each partition holds.
+	const partitions: { table: string; model: string; vectors: number; files: number }[] = [];
+	try {
+		const counts = eng.backend.vecPartitionCounts();
+		const filesByModel = new Map<string, number>();
+		for (const model of Object.values(manifest.fileModelsReadonly)) {
+			if (model !== manifest.embeddingModel) filesByModel.set(model, (filesByModel.get(model) ?? 0) + 1);
+		}
+		for (const [model, files] of filesByModel) {
+			const table = partitionTableName(model);
+			partitions.push({ table, model, vectors: counts[table] ?? 0, files });
+		}
+		for (const table of eng.backend.vecPartitionTables()) {
+			if (table === DEFAULT_VEC_TABLE || partitions.some((p) => p.table === table)) continue;
+			// A table whose model no longer appears in file_models (partition
+			// removed from config): still report it so the orphan is visible.
+			partitions.push({ table, model: "(removed partition)", vectors: counts[table] ?? 0, files: 0 });
+		}
+	} catch {
+		// index stores may not exist yet
+	}
 	return {
 		project: eng.projectName,
 		projectDir: eng.projectDir,
@@ -49,6 +73,10 @@ export function statusPayload(eng: ContextEngine, ext: ExtDashboardState) {
 			embeddingModel: eng.config.embeddingModel,
 			embeddingResolved: manifest.embeddingModel,
 			embeddingReason,
+			/** Issue #55: extra embedding partitions with live vector counts (empty = feature off). */
+			embeddingPartitions: partitions,
+			/** Issue #55: partitions currently configured (glob + model), as written. */
+			embeddingPartitionConfig: eng.config.embeddingPartitions,
 			topK: eng.config.retrievalTopK,
 			rerank: eng.config.retrievalRerank,
 			chunking: eng.config.indexerChunking,

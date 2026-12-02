@@ -22,8 +22,8 @@ export class LocalBackend {
 		this.graphStore = new GraphStore(path.join(basePath, "graph"));
 	}
 
-	ingest(chunks: Chunk[], nodes: GraphNode[], edges: GraphEdge[]): void {
-		this.vectorStore.ingest(chunks);
+	ingest(chunks: Chunk[], nodes: GraphNode[], edges: GraphEdge[], opts: { defaultModel?: string } = {}): void {
+		this.vectorStore.ingest(chunks, opts);
 		this.ftsStore.ingest(chunks);
 		this.graphStore.ingest(nodes, edges);
 	}
@@ -35,8 +35,34 @@ export class LocalBackend {
 		this.graphStore.checkpointWal();
 	}
 
-	vectorSearch(queryEmbedding: readonly number[], topK = 10, filters?: { filePath?: string }): Chunk[] {
-		return this.vectorStore.search(queryEmbedding, topK, filters);
+	vectorSearch(
+		queryEmbedding: readonly number[],
+		topK = 10,
+		filters?: { filePath?: string },
+		/** Issue #55: partition table to search (default partition when omitted). */
+		table?: string,
+	): Chunk[] {
+		return this.vectorStore.search(queryEmbedding, topK, filters, table);
+	}
+
+	/** Issue #55: every vector partition table present in the store (default first). */
+	vecPartitionTables(): string[] {
+		return this.vectorStore.vecTables();
+	}
+
+	/** Issue #55: vector count of one partition table (0 when absent). */
+	vecPartitionCount(table: string): number {
+		return this.vectorStore.partitionCount(table);
+	}
+
+	/** Issue #55: per-table vector counts for every partition present. */
+	vecPartitionCounts(): Record<string, number> {
+		return this.vectorStore.partitionCounts();
+	}
+
+	/** Issue #55: drop one non-default partition table (chunk rows stay). */
+	dropVecPartition(table: string): void {
+		this.vectorStore.dropVecPartition(table);
 	}
 
 	ftsSearch(query: string, topK = 30): { id: string; rank: number }[] {
@@ -187,6 +213,11 @@ export class LocalBackend {
 	 */
 	declaredVecDim(): number | null {
 		return this.vectorStore.declaredVecDim();
+	}
+
+	/** Issue #55: dimension declared by ANY partition table's DDL (null when absent). */
+	declaredVecDimFor(table: string): number | null {
+		return this.vectorStore.declaredVecDimFor(table);
 	}
 
 	getCachedCompression(chunkId: string, level: string): string | null {

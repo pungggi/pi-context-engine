@@ -2,7 +2,7 @@
 
 All notable changes to `pi-context-engine`. Versions are tag-driven: pushing `vX.Y.Z` triggers CI to publish with OIDC + provenance (see `docs/PUBLISHING.md`). Date format: YYYY-MM-DD.
 
-## Unreleased
+## 0.14.0 - 2026-12-02
 
 ### Added
 

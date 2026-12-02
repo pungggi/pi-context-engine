@@ -14,7 +14,14 @@ import { chunkProse, extractDocLinkTargets, isProseLanguage, proseHasStructure }
 import { chunkSemanticProse } from "./semantic-chunker.js";
 import { applyContextHeaderToChunk, stripContextHeader } from "./context-header.js";
 import { Embedder, selectBackend, resolveEmbedThreads, DEFAULT_LOCAL_MODEL, DEFAULT_OLLAMA_MODEL } from "./embedder.js";
-import { computeProjectProfile, resolveLocalModel, type ProjectProfile } from "./model-resolver.js";
+import {
+	computeProjectProfile,
+	partitionTableName,
+	resolveLocalModel,
+	resolveModelForFile,
+	type ProjectProfile,
+} from "./model-resolver.js";
+import { CHUNK_MODEL_META } from "../storage/vector-store.js";
 import { LANGUAGE_MAP } from "./languages.js";
 import { EmbeddingCache } from "./embedding-cache.js";
 import { Manifest, CURRENT_SCHEMA_VERSION } from "./manifest.js";
@@ -121,6 +128,8 @@ interface PreparedBatch {
 	batchFilesToReplace: string[];
 	batchManifestUpdates: [string, string][];
 	batchIndexed: string[];
+	/** Issue #55: model each file in this batch was embedded with (for manifest.file_models). */
+	batchFileModels: Map<string, string>;
 	toChunk: { filePath: string; relPath: string; content: string; contentHash: string; language: string }[];
 }
 
@@ -312,6 +321,36 @@ async function embedChunks(
 	return { hits: chunks.length - missIndices.length, misses: missIndices.length };
 }
 
+/**
+ * Issue #55: embed a mixed batch. Chunks are grouped by the model stamped on
+ * them (CHUNK_MODEL_META) and each group goes through its own embedder +
+ * cache, so one file-batch can span several partitions without ever mixing
+ * vector spaces. Groups run sequentially so one ONNX session is busy at a time.
+ */
+async function embedChunksPartitioned(
+	chunks: Chunk[],
+	defaultHandle: { embedder: Embedder; cache: EmbeddingCache },
+	forModel: (model: string) => Promise<{ embedder: Embedder; cache: EmbeddingCache }>,
+): Promise<{ hits: number; misses: number }> {
+	const groups = new Map<string, Chunk[]>();
+	for (const chunk of chunks) {
+		const stamped = chunk.metadata[CHUNK_MODEL_META];
+		const model = typeof stamped === "string" && stamped !== "" ? stamped : defaultHandle.embedder.modelName;
+		const list = groups.get(model);
+		if (list) list.push(chunk);
+		else groups.set(model, [chunk]);
+	}
+	let hits = 0;
+	let misses = 0;
+	for (const [model, group] of groups) {
+		const target = model === defaultHandle.embedder.modelName ? defaultHandle : await forModel(model);
+		const stats = await embedChunks(group, target.embedder, target.cache);
+		hits += stats.hits;
+		misses += stats.misses;
+	}
+	return { hits, misses };
+}
+
 /** Parse recent git history into searchable chunks (upstream git_indexer.py). */
 export async function indexCommits(
 	projectDir: string,
@@ -461,7 +500,7 @@ export async function runIndexing(
 		callbacks?: IndexCallbacks;
 		/** Reuse an already-constructed backend/embedder (the long-lived server path);
 		 * a null backend falls through to a fresh LocalBackend (used by resetIndex). */
-		runtime?: { backend?: LocalBackend | null; embedder: Embedder };
+		runtime?: IndexRuntime;
 	} = {},
 ): Promise<IndexResult> {
 	const projectDir = fs.realpathSync(path.resolve(projectDirInput));
@@ -485,12 +524,27 @@ export async function runIndexing(
 	});
 }
 
+/**
+ * Reusable runtime handles a caller may hand the pipeline (engine tests and
+ * the long-lived server path). `embedder` is the DEFAULT-partition embedder.
+ * Issue #55: `partitionEmbedders` maps a partition model id to its embedder —
+ * a test seam so partition runs never download a model; production builds
+ * them lazily via selectBackend.
+ */
+export interface IndexRuntime<TReranker = unknown> {
+	backend?: LocalBackend | null;
+	embedder: Embedder;
+	partitionEmbedders?: Map<string, Embedder>;
+	/** Engine-only extra (the retriever's opt-in cross-encoder); unused by the pipeline. */
+	reranker?: TReranker;
+}
+
 async function runIndexingLocked(
 	config: Config,
 	projectDir: string,
 	storageBase: string,
 	options: { full?: boolean; targetPath?: string | null; maxAutoFiles?: number; callbacks?: IndexCallbacks },
-	runtime?: { backend?: LocalBackend | null; embedder: Embedder },
+	runtime?: IndexRuntime,
 ): Promise<IndexResult> {
 	let { full = false, targetPath = null } = options;
 	const { callbacks = {} } = options;
@@ -734,10 +788,18 @@ async function runIndexingLocked(
 	};
 
 	// ── Lazy embedder + cache ─────────────────────────────────────────────
+	// holders.embedder is the DEFAULT-partition embedder (runtime seam or the
+	// resolved local model). Issue #55: extra partition models get their own
+	// embedder + cache on demand (extra map); EmbeddingCache is salted per
+	// backend:model, so several instances over the same db file never collide
+	// and a stored vector is only ever reused under the model that made it.
 	const holders: { embedder: Embedder | null; cache: EmbeddingCache | null } = {
 		embedder: runtime?.embedder ?? null,
 		cache: null,
 	};
+	const extraEmbedders: Map<string, { embedder: Embedder; cache: EmbeddingCache }> = new Map();
+	const openCache = (embedder: Embedder): EmbeddingCache =>
+		new EmbeddingCache(path.join(storageBase, "embedding_cache.db"), { modelSalt: embedder.cacheSalt });
 	const ensureEmbedder = async (): Promise<{ embedder: Embedder; cache: EmbeddingCache }> => {
 		if (!holders.embedder) {
 			// Issue #53: ONE resolver for query and index sides — the model id
@@ -760,12 +822,26 @@ async function runIndexingLocked(
 			}
 			holders.embedder = new Embedder(backendImpl);
 		}
-		if (!holders.cache) {
-			holders.cache = new EmbeddingCache(path.join(storageBase, "embedding_cache.db"), {
-				modelSalt: holders.embedder.cacheSalt,
-			});
-		}
+		if (!holders.cache) holders.cache = openCache(holders.embedder);
 		return { embedder: holders.embedder, cache: holders.cache };
+	};
+	/**
+	 * Issue #55: embedder + cache for a partition model (lazily built). The
+	 * default model maps to the default embedder, so a partition naming the
+	 * same model shares the default table and costs nothing extra.
+	 */
+	const ensureEmbedderFor = async (model: string): Promise<{ embedder: Embedder; cache: EmbeddingCache }> => {
+		const base = await ensureEmbedder();
+		if (model === base.embedder.modelName) return base;
+		const hit = extraEmbedders.get(model);
+		if (hit) return hit;
+		const injected = runtime?.partitionEmbedders?.get(model);
+		const embedder =
+			injected ?? new Embedder(await selectBackend({ model, threads: resolveEmbedThreads(config.indexerEmbedThreads) }));
+		const entry = { embedder, cache: openCache(embedder) };
+		extraEmbedders.set(model, entry);
+		log?.(`  [embedding] partition model ${embedder.modelName} (${embedder.dimension} dims)`);
+		return entry;
 	};
 
 	/**
@@ -802,6 +878,57 @@ async function runIndexingLocked(
 	// and tests (on Windows an open handle makes the storage directory
 	// undeletable, which is how this was caught).
 	try {
+
+		// ── Issue #55: per-folder partition routing ─────────────────────────
+		// The default embedder is resolved EAGERLY whenever there is work, even
+		// for a run over unchanged files: the skip rule below compares each
+		// file's recorded model with the model it resolves to NOW, which needs
+		// the concrete default model id. Costs nothing on the steady state (the
+		// gate below initialises it anyway as soon as a manifest exists).
+		let fileModelFor: (rel: string) => string;
+		// What a file with NO recorded model is assumed to be embedded with: the
+		// default partition model. A legacy (pre-#55) manifest therefore reads
+		// as "all default" and is left alone until a partition really moves it.
+		let defaultModelForRouting = "";
+		if (fileList.length > 0) {
+			const base = await ensureEmbedder();
+			if (config.embeddingPartitions.length > 0 && base.embedder.backendName !== "local") {
+				// Ollama path unchanged (issue #55 non-goal): one backend, one model.
+				log?.(
+					`  [embedding] embedding.partitions ignored: backend '${base.embedder.backendName}' serves one model (${base.embedder.modelName})`,
+				);
+			}
+			const defaultModel = base.embedder.modelName;
+			const partitions =
+				base.embedder.backendName === "local" ? config.embeddingPartitions : [];
+			fileModelFor = (rel: string): string => resolveModelForFile(rel, partitions, defaultModel);
+			defaultModelForRouting = defaultModel;
+		} else {
+			const pending = holders.embedder?.modelName ?? "";
+			fileModelFor = () => pending;
+			defaultModelForRouting = pending;
+		}
+
+		/**
+		 * Issue #55 heal: a partition table whose DDL dim no longer matches its
+		 * model's embedder (model re-pulled in another size, interrupted rebuild)
+		 * would make every insert throw. Drop just that table and forget the
+		 * file_models entries pointing at it, so the matching files re-embed in
+		 * this run while every other partition is untouched. The DEFAULT table
+		 * is guarded by the dim/model migration gate below, not here.
+		 */
+		const healPartitionTable = async (model: string): Promise<void> => {
+			const table = partitionTableName(model);
+			if (backend.declaredVecDimFor(table) === null) return; // absent: created on first ingest
+			const handle = await ensureEmbedderFor(model);
+			const declared = backend.declaredVecDimFor(table);
+			if (declared === null || declared === handle.embedder.dimension) return;
+			log?.(`  [partition] rebuilding ${table}: dim ${declared} → ${handle.embedder.dimension} for model ${model}`);
+			backend.dropVecPartition(table);
+			for (const rel of Object.keys(manifest.fileEntries)) {
+				if (manifest.fileModel(rel) === model) manifest.setFileModel(rel, "");
+			}
+		};
 
 		// Dimension/model migration: a backend or model swap invalidates every
 		// stored vector. Three signals count: the manifest dim (recorded at the
@@ -893,9 +1020,21 @@ async function runIndexingLocked(
 					}
 				}
 				const contentHash = sha256Hex(content);
-				if (!full && !manifest.hasChanged(relPath, contentHash)) {
+				// Issue #55: a file is (re-)embedded when its content changed OR the
+				// model it resolves to differs from the one its vectors were embedded
+				// with. This is the payoff of per-file identity: adding or removing a
+				// partition re-embeds ONLY the matching files, nothing else. A file
+				// with NO recorded model (pre-#55 manifest) is assumed to be in the
+				// default partition, so a legacy index behaves exactly as before and
+				// is not re-embedded on upgrade.
+				const fileModel = fileModelFor(relPath);
+				const recordedModel = manifest.fileModel(relPath) ?? defaultModelForRouting;
+				if (!full && !manifest.hasChanged(relPath, contentHash) && recordedModel === fileModel) {
 					log?.(`  [skip] ${relPath} (unchanged)`);
 					continue;
+				}
+				if (manifest.getHash(relPath) !== undefined && recordedModel !== fileModel) {
+					log?.(`  [partition] ${relPath}: ${manifest.fileModel(relPath) ?? "?"} → ${fileModel}`);
 				}
 				toChunk.push({
 					filePath,
@@ -912,6 +1051,9 @@ async function runIndexingLocked(
 			const batchFilesToReplace: string[] = [];
 			const batchManifestUpdates: [string, string][] = [];
 			const batchIndexed: string[] = [];
+			// Issue #55: resolved model per file in this batch (written to
+			// manifest.file_models after a successful ingest).
+			const batchFileModels = new Map<string, string>();
 
 			for (const item of toChunk) {
 				await yieldToEventLoop();
@@ -1076,6 +1218,11 @@ async function runIndexingLocked(
 				if (config.indexerContextHeaders) {
 					for (const chunk of chunks) applyContextHeaderToChunk(chunk, importedModules);
 				}
+				// Issue #55: stamp the partition model on every chunk so embedChunks
+				// picks the right embedder and VectorStore.ingest the right table.
+				const itemModel = fileModelFor(item.relPath);
+				for (const chunk of chunks) chunk.metadata[CHUNK_MODEL_META] = itemModel;
+				batchFileModels.set(item.relPath, itemModel);
 				batchChunks.push(...chunks);
 				batchManifestUpdates.push([item.relPath, item.contentHash]);
 				batchIndexed.push(item.relPath);
@@ -1083,7 +1230,16 @@ async function runIndexingLocked(
 
 			progress?.(Math.min(batchIndex + batchPaths.length, fileList.length), fileList.length);
 
-			return { batchChunks, batchNodes, batchEdges, batchFilesToReplace, batchManifestUpdates, batchIndexed, toChunk };
+			return {
+				batchChunks,
+				batchNodes,
+				batchEdges,
+				batchFilesToReplace,
+				batchManifestUpdates,
+				batchIndexed,
+				batchFileModels,
+				toChunk,
+			};
 		};
 
 		/** Ingest a prepared batch. Its embed already resolved (or was not needed). */
@@ -1094,19 +1250,18 @@ async function runIndexingLocked(
 				// Per-batch deletes happen AFTER embed succeeds, so an embed failure
 				// can never wipe previously-indexed rows.
 				backend.deleteByFiles(b.batchFilesToReplace);
-				backend.ingest(b.batchChunks, b.batchNodes, b.batchEdges);
+				// Issue #55: chunks stamped with the default model go to chunks_vec;
+				// the store needs the default id to tell them from partition chunks.
+				backend.ingest(b.batchChunks, b.batchNodes, b.batchEdges, { defaultModel: holders.embedder?.modelName });
 			} else if (b.batchFilesToReplace.length > 0) {
 				backend.deleteByFiles(b.batchFilesToReplace);
 			}
 			if (b.batchChunks.length > 0 || b.batchFilesToReplace.length > 0) {
 				for (const [rel, hash] of b.batchManifestUpdates) manifest.update(rel, hash);
-				// Issue #53: record which model each file's vectors were embedded
-				// with (PR 2 partitions the vec table per model; a file whose model
-				// changes will re-embed alone). Absent entry = legacy manifest.
-				const runModel = holders.embedder?.modelName;
-				if (runModel) {
-					for (const [rel] of b.batchManifestUpdates) manifest.setFileModel(rel, runModel);
-				}
+				// Issue #53/#55: record which model each file's vectors were embedded
+				// with. The next run compares it with the model the file resolves to
+				// and re-embeds the file alone when they differ.
+				for (const [rel, model] of b.batchFileModels) manifest.setFileModel(rel, model);
 				result.indexedFiles.push(...b.batchIndexed);
 				result.totalChunks += b.batchChunks.length;
 			}
@@ -1117,10 +1272,12 @@ async function runIndexingLocked(
 		/** Start the embed WITHOUT awaiting it: its wait is where the next batch's prep runs. */
 		const startEmbed = (b: PreparedBatch, batchIndex: number): Promise<{ hits: number; misses: number }> => {
 			return (async () => {
-				const { embedder: emb, cache: cch } = await ensureEmbedder();
-				manifest.embeddingDim = emb.dimension;
-				manifest.embeddingModel = emb.modelName;
-				return embedChunks(b.batchChunks, emb, cch);
+				const base = await ensureEmbedder();
+				manifest.embeddingDim = base.embedder.dimension;
+				manifest.embeddingModel = base.embedder.modelName;
+				// Issue #55: every chunk already carries its resolved model, so the
+				// partitioned embed needs no routing decision here.
+				return embedChunksPartitioned(b.batchChunks, base, ensureEmbedderFor);
 			})();
 		};
 
@@ -1146,6 +1303,9 @@ async function runIndexingLocked(
 				carry = null;
 			}
 			if (prepared.batchChunks.length > 0) {
+				// Issue #55: make sure every partition this batch writes to is at the
+				// right dim before the embed starts inserting into it.
+				for (const model of new Set(prepared.batchFileModels.values())) await healPartitionTable(model);
 				const embedPromise = startEmbed(prepared, batchIndex);
 				// Attach a no-op catch NOW: if the embed rejects mid-prep of the
 				// next batch, it must not fire as an unhandled rejection before
@@ -1357,7 +1517,8 @@ async function runIndexingLocked(
 					const stats = await embedChunks(git.chunks, emb, cch);
 					totalCacheHits += stats.hits;
 					totalCacheMisses += stats.misses;
-					backend.ingest(git.chunks, git.nodes, git.edges);
+					// Commits are never stamped with a model → default table.
+					backend.ingest(git.chunks, git.nodes, git.edges, { defaultModel: emb.modelName });
 					result.totalChunks += git.chunks.length;
 					if (git.headSha) manifest.lastGitSha = git.headSha;
 					log?.(`  [git] ${git.chunks.length} commit(s) indexed`);
@@ -1384,6 +1545,11 @@ async function runIndexingLocked(
 		if (holders.cache) {
 			result.cacheHits = holders.cache.hitCount;
 			result.cacheMisses = holders.cache.missCount;
+			// Issue #55: partition caches tally their own hits/misses.
+			for (const { cache } of extraEmbedders.values()) {
+				result.cacheHits += cache.hitCount;
+				result.cacheMisses += cache.missCount;
+			}
 		} else {
 			result.cacheHits = totalCacheHits;
 			result.cacheMisses = totalCacheMisses;
@@ -1399,6 +1565,7 @@ async function runIndexingLocked(
 		// Release handles on EVERY path: a mid-run rejection (embed failure,
 		// backend crash) must not leak them. Success-path bookkeeping above
 		// reads the live counters before this closes the cache.
+		for (const { cache } of extraEmbedders.values()) cache.close();
 		if (holders.cache) holders.cache.close();
 		if (ownsBackend) backend.close();
 	}

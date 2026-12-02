@@ -10,7 +10,14 @@ import { loadConfigForProject, resolveOllamaUrl } from "./config.js";
 import { atomicWriteText, epochSeconds, humaniseRelativeTime, projectStorageDir, sha256Hex } from "./utils.js";
 import { LocalBackend } from "./storage/local-backend.js";
 import { Embedder, selectBackend, resolveEmbedThreads } from "./indexer/embedder.js";
-import { computeProjectProfile, resolveLocalModel, type ProjectProfile, type ResolvedLocalModel } from "./indexer/model-resolver.js";
+import {
+	computeProjectProfile,
+	partitionModels,
+	partitionTableName,
+	resolveLocalModel,
+	type ProjectProfile,
+	type ResolvedLocalModel,
+} from "./indexer/model-resolver.js";
 import { Manifest } from "./indexer/manifest.js";
 import { HybridRetriever } from "./retrieval/retriever.js";
 import { LocalReranker } from "./retrieval/reranker.js";
@@ -22,7 +29,7 @@ import { SessionCapture } from "./memory/session-capture.js";
 import { drainOne, enqueueSessionRollup, enqueueTurn, type CompressionDeps } from "./memory/compressor.js";
 import { compress, expand, compressWithCounts, DEFAULT_LEVEL } from "./memory/grammar.js";
 import { cosine } from "./memory/extractive.js";
-import { AutomaticIndexFileLimitError, collectProjectRelPaths, runIndexing, withPipelineLock, type IndexResult } from "./indexer/pipeline.js";
+import { AutomaticIndexFileLimitError, collectProjectRelPaths, runIndexing, withPipelineLock, type IndexResult, type IndexRuntime } from "./indexer/pipeline.js";
 import { runIndexingOffloaded } from "./indexer/offload.js";
 import { acquireIndexLock, readIndexLockState } from "./indexer/index-lock.js";
 import { getModelPricing } from "./pricing.js";
@@ -89,6 +96,13 @@ function ftMatchQuery(topic: string): string {
 	return content.map((t) => `"${t.replace(/"/g, '""')}"`).join(" OR ");
 }
 
+/** Set equality helper for the post-reindex embedder reset (issue #55). */
+function setsEqual(a: Set<string>, b: Set<string>): boolean {
+	if (a.size !== b.size) return false;
+	for (const x of a) if (!b.has(x)) return false;
+	return true;
+}
+
 /** Reciprocal rank fusion of ranked string lists, deduping on content key. */
 export function rrfMerge(rankedLists: string[][], top: number): string[] {
 	const scores = new Map<string, number>();
@@ -133,8 +147,9 @@ export interface EngineOptions {
 	config?: Config;
 	/** Test seam: reuse an existing backend/embedder/reranker instead of
 	 * auto-detecting. `backend` may be nulled by resetIndex — the pipeline
-	 * then constructs a fresh one. */
-	runtime?: { backend?: LocalBackend | null; embedder: Embedder; reranker?: LocalReranker };
+	 * then constructs a fresh one. Issue #55: `partitionEmbedders` maps a
+	 * partition model id to its embedder so partition tests never download. */
+	runtime?: IndexRuntime<LocalReranker>;
 	/** Read-only CLI usage (issue #32.4): no session snapshot/row, no rollup
 	 * on shutdown, so `pce ...` runs never pollute the project's session
 	 * history (session lists, recall candidates, dashboard). */
@@ -157,6 +172,12 @@ export interface WarmupReport {
 	resolvedReason?: "config" | "code" | "prose";
 	/** Issue #53: project code-file share behind an auto pick. */
 	codeRatio?: number;
+	/**
+	 * Issue #55: every extra embedding partition loaded by warmup, with the
+	 * model, its dimension and how many vectors live in its table. Empty when
+	 * no partitions are configured (or the backend serves one model).
+	 */
+	partitions?: { table: string; model: string; dimension: number; vectors: number }[];
 	/** Present only when retrieval.rerank is "local". */
 	reranker?: string;
 	rerankerReady?: boolean;
@@ -184,14 +205,21 @@ export class ContextEngine {
 	readonly projectName: string;
 	readonly storageBase: string;
 	config: Config;
-	private injectedRuntime:
-		| { backend?: LocalBackend | null; embedder: Embedder; reranker?: LocalReranker }
-		| undefined;
+	private injectedRuntime: IndexRuntime<LocalReranker> | undefined;
 	private backendInstance: LocalBackend | null = null;
 	private embedderInstance: Embedder | null = null;
 	/** Issue #53: memoized local-model resolution (profile + config), shared
 	 * by getEmbedder and warmup; reset when a reindex changes the model. */
 	private embeddingResolution: ResolvedLocalModel | null = null;
+	/**
+	 * Issue #55: query-side embedders for the extra partitions, keyed by
+	 * vector table. Loaded lazily from the models the manifest actually used
+	 * (plus configured partitions); dropped after a reindex that changed the
+	 * model set so the next search reloads what the index now holds.
+	 */
+	private partitionEmbedders: Map<string, Embedder> | null = null;
+	/** Model ids behind partitionEmbedders (the table name is a one-way hash). */
+	private partitionModelsLoaded: string[] = [];
 	private retrieverInstance: HybridRetriever | null = null;
 	private rerankerInstance: LocalReranker | null = null;
 	private compressorInstance: Compressor | null = null;
@@ -294,9 +322,46 @@ export class ContextEngine {
 				expandContext: this.config.retrievalExpandContext,
 				autoElaborate: this.config.retrievalAutoElaborate,
 				reranker: this.getReranker(),
+				partitionEmbedders: await this.getPartitionEmbedders(),
 			});
 		}
 		return this.retrieverInstance;
+	}
+
+	/**
+	 * Issue #55: query-side embedders for every extra partition, keyed by
+	 * vector table. The model set is the union of what the manifest says the
+	 * index was embedded with (file_models) and what config currently names,
+	 * filtered to tables that actually exist with at least one vector — so a
+	 * partition removed from config is not loaded, and a configured one with
+	 * nothing indexed yet costs nothing. The default model is served by the
+	 * default embedder and never duplicated here. Injected test runtimes may
+	 * pre-seed the map (no model download); otherwise selectBackend loads each
+	 * model on demand and memoises it.
+	 */
+	private async getPartitionEmbedders(): Promise<Map<string, Embedder>> {
+		if (this.partitionEmbedders) return this.partitionEmbedders;
+		const out = new Map<string, Embedder>();
+		this.partitionEmbedders = out;
+		const defaultEmbedder = await this.getEmbedder();
+		// Ollama path unchanged: one backend, one model, partitions ignored.
+		if (defaultEmbedder.backendName !== "local") return out;
+		const models = new Set<string>([
+			...Object.values(new Manifest(path.join(this.storageBase, "manifest.json")).fileModelsReadonly),
+			...partitionModels(this.config.embeddingPartitions),
+		]);
+		models.delete(defaultEmbedder.modelName);
+		for (const model of models) {
+			const table = partitionTableName(model);
+			if (this.backend.vecPartitionCount(table) === 0) continue;
+			const injected = this.injectedRuntime?.partitionEmbedders?.get(model);
+			const embedder =
+				injected ??
+				new Embedder(await selectBackend({ model, threads: resolveEmbedThreads(this.config.indexerEmbedThreads) }));
+			out.set(table, embedder);
+			this.partitionModelsLoaded.push(model);
+		}
+		return out;
 	}
 
 	/**
@@ -333,6 +398,19 @@ export class ContextEngine {
 			if (this.embeddingResolution.reason !== "config") {
 				report.codeRatio = this.embeddingResolution.codeRatio;
 			}
+		}
+		// Issue #55: load every partition the index (or config) needs and list
+		// each with its vector count, so warmup pre-caches ALL models a query
+		// will embed with — not just the default one.
+		const partitions = await this.getPartitionEmbedders();
+		if (partitions.size > 0) {
+			const counts = this.backend.vecPartitionCounts();
+			report.partitions = [...partitions].map(([table, emb]) => ({
+				table,
+				model: emb.modelName,
+				dimension: emb.dimension,
+				vectors: counts[table] ?? 0,
+			}));
 		}
 		const reranker = this.getReranker();
 		if (reranker) {
@@ -632,11 +710,20 @@ export class ContextEngine {
 		// memoized query embedder so the next search embeds in the NEW space
 		// instead of silently degrading against the old one. Injected test
 		// runtimes are never reset (they are the seam tests rely on).
+		// Issue #55: the same applies to the partition embedders — a run that
+		// added or removed a partition changed the model set, so reload it.
 		if (!this.injectedRuntime && this.embedderInstance) {
-			const manifestModel = new Manifest(path.join(this.storageBase, "manifest.json")).embeddingModel;
-			if (manifestModel !== null && manifestModel !== this.embedderInstance.modelName) {
+			const manifestNow = new Manifest(path.join(this.storageBase, "manifest.json"));
+			const defaultChanged =
+				manifestNow.embeddingModel !== null && manifestNow.embeddingModel !== this.embedderInstance.modelName;
+			const modelsNow = new Set(Object.values(manifestNow.fileModelsReadonly));
+			const partitionSetChanged =
+				this.partitionEmbedders !== null && !setsEqual(new Set(this.partitionModelsLoaded), modelsNow);
+			if (defaultChanged || partitionSetChanged) {
 				this.embedderInstance = null;
 				this.embeddingResolution = null;
+				this.partitionEmbedders = null;
+				this.partitionModelsLoaded = [];
 			}
 		}
 		if (offloaded) {

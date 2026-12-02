@@ -778,6 +778,14 @@ export default function contextEngineExtension(pi: ExtensionAPI) {
 					`auto: ${report.resolvedReason} project (code ${Math.round((report.codeRatio ?? 0) * 100)}% of files)`,
 				);
 			}
+			// Issue #55: every extra embedding partition loaded by warmup.
+			if (report.partitions && report.partitions.length > 0) {
+				parts.push(
+					report.partitions
+						.map((p) => `partition ${p.model} (${p.dimension} dims, ${p.vectors.toLocaleString()} vectors)`)
+						.join(" · "),
+				);
+			}
 			if (report.reranker) {
 				parts.push(report.rerankerReady ? `reranker ${report.reranker} ready` : `reranker ${report.reranker} FAILED: ${report.rerankerError}`);
 			}

@@ -4,6 +4,28 @@ All notable changes to `pi-context-engine`. Versions are tag-driven: pushing `vX
 
 ## Unreleased
 
+### Added
+
+- **Opt-in per-folder embedding partitions (issue #55).** `embedding.partitions`
+  is a list of `{ glob, model }` entries; each file is embedded with the model of
+  the first glob its project-relative path matches, or the default model when
+  none does. Mixed repos (app code plus a large docs site) no longer have to
+  settle for one model for everything.
+  - **Targeted re-embeds:** a file is re-embedded only when its content or its
+    resolved model changes, so adding or removing a partition touches just the
+    matching files. The global model-identity gate still guards the default
+    partition only.
+  - **Storage:** the default partition keeps `chunks_vec` (zero migration for
+    existing users); every other model gets `chunks_vec_p_<id>`, its own
+    dimension, and the same chunk rows. Tables are per model, not per glob.
+  - **Search:** the query is embedded once per non-empty partition and the ranked
+    lists are fused like the BM25 list. Empty partitions cost nothing.
+  - **Engine:** partition embedders load lazily from the models the manifest
+    records; `/context-warmup` and the dashboard list every loaded model with
+    its vector count.
+  - **Ollama** is unchanged: a single-model backend ignores partitions and logs it.
+  - No new dependency: globs use a small built-in `**`/`*`/`?` matcher.
+
 ### Fixed
 
 - **The auto embedding-model profile under-counted code for every language the

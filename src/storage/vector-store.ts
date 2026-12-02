@@ -9,28 +9,47 @@
  * INSERT...SELECT / scalar-subquery forms (rowid never crosses the bind
  * boundary), mirroring the upstream batch-delete shape.
  *
- * And never `rowid IN (SELECT …)` against chunks_vec: vec0 does not turn an
+ * And never `rowid IN (SELECT …)` against a vec0 table: vec0 does not turn an
  * IN-subquery into rowid seeks, it scans every stored vector and tests each
  * one. Per-chunk that made ingest quadratic (14 ms per batch at the start of
  * an index, 2,000 ms at 35k vectors; 187 s of a 190 s benchmark).
+ *
+ * Issue #55: embeddings are partitioned per MODEL. The default partition keeps
+ * the historical `chunks_vec` table (zero migration for users without
+ * partitions); every other model lives in `chunks_vec_p_<id>` (see
+ * partitionTableName). All partition tables are rowid-linked to the same
+ * `chunks` rows and carry their own dimension. Table enumeration always comes
+ * from sqlite_master, never from config, so a partition removed from config
+ * is still cleaned up.
  */
 import fs from "node:fs";
 import path from "node:path";
 import { immediateTransaction, openDatabase, type SqliteHandle } from "../sqlite.js";
 import { batchedParams } from "../utils.js";
 import { parseContextHeaderUnit } from "../indexer/context-header.js";
+import { DEFAULT_VEC_TABLE, partitionTableName } from "../indexer/model-resolver.js";
 import type { Chunk, ChunkType } from "../types.js";
 
 const MAX_CONTENT_CHARS = 5_000;
+/** Prefix of every non-default partition table (DEFAULT_VEC_TABLE is `chunks_vec`). */
+export const PARTITION_TABLE_PREFIX = "chunks_vec_p_";
+
+/** Chunk metadata key carrying the model a chunk was embedded with (set by the pipeline). */
+export const CHUNK_MODEL_META = "embedding_model";
 
 export function serializeVec(vec: readonly number[]): Buffer {
 	return Buffer.from(Float32Array.from(vec).buffer);
+}
+
+export interface VecSearchFilters {
+	filePath?: string;
 }
 
 type Sqlite = SqliteHandle;
 
 export class VectorStore {
 	private db: Sqlite;
+	/** Dimension of the DEFAULT partition table only (null: table absent). */
 	private dim: number | null = null;
 	constructor(dbPath: string) {
 		fs.mkdirSync(dbPath, { recursive: true });
@@ -40,11 +59,43 @@ export class VectorStore {
 		this.ensureTables();
 	}
 
-	private vecTableExists(): boolean {
-		const row = this.db
-			.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='chunks_vec'")
-			.get() as { sql: string } | undefined;
+	/** Validate a partition table name before it is interpolated into SQL. */
+	private assertVecTable(table: string): void {
+		if (table !== DEFAULT_VEC_TABLE && !table.startsWith(PARTITION_TABLE_PREFIX)) {
+			throw new Error(`not a vector partition table: ${table}`);
+		}
+	}
+
+	private tableExists(table: string): boolean {
+		const row = this.db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name=?").get(table) as
+			| { name: string }
+			| undefined;
 		return row !== undefined;
+	}
+
+	private vecTableExists(): boolean {
+		return this.tableExists(DEFAULT_VEC_TABLE);
+	}
+
+	/**
+	 * Every vector partition table currently in the store (default first when
+	 * present), read from sqlite_master. Source of truth for deletes, clears
+	 * and per-table dimension checks, so a table whose partition was removed
+	 * from config is never orphaned.
+	 *
+	 * Only true vec0 tables count: sqlite-vec gives each one shadow tables
+	 * (`<name>_chunks`, `<name>_rowids`, ...) whose names share the prefix,
+	 * so the candidate list is filtered on the DDL declaring `USING vec0`.
+	 */
+	vecTables(): string[] {
+		const rows = this.db
+			.prepare("SELECT name, sql FROM sqlite_master WHERE type='table' AND (name=? OR name LIKE ?) ORDER BY name")
+			.all(DEFAULT_VEC_TABLE, `${PARTITION_TABLE_PREFIX}%`) as { name: string; sql: string | null }[];
+		const names = rows.filter((r) => r.sql && /USING\s+vec0\s*\(/i.test(r.sql)).map((r) => r.name);
+		// Deterministic order: default partition first, then the rest as stored.
+		return names.includes(DEFAULT_VEC_TABLE)
+			? [DEFAULT_VEC_TABLE, ...names.filter((n) => n !== DEFAULT_VEC_TABLE)]
+			: names;
 	}
 
 	private ensureTables(): void {
@@ -103,43 +154,82 @@ export class VectorStore {
 	 * after all its rows were deleted.
 	 */
 	declaredVecDim(): number | null {
-		const row = this.db
-			.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='chunks_vec'")
-			.get() as { sql: string | null } | undefined;
+		return this.declaredVecDimFor(DEFAULT_VEC_TABLE);
+	}
+
+	/** Dimension declared by any partition table's DDL, or null when absent. */
+	declaredVecDimFor(table: string): number | null {
+		this.assertVecTable(table);
+		const row = this.db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name=?").get(table) as
+			| { sql: string | null }
+			| undefined;
 		if (!row?.sql) return null;
 		const m = /float\[(\d+)\]/.exec(row.sql);
 		return m ? Number(m[1]) : null;
 	}
 
-	private dropVecTable(): void {
-		this.db.exec("DROP TABLE IF EXISTS chunks_vec");
-		// The vec rows are keyed to chunks.rowid; without the metadata wipe a
-		// recreated table would silently miss every previously indexed chunk.
-		this.db.exec("DELETE FROM chunks");
-		this.db.exec("DELETE FROM chunk_compressions");
+	/**
+	 * Number of vectors in one partition table (0 when absent). Cheap enough
+	 * for the retriever to poll every partition before embedding a query.
+	 */
+	partitionCount(table: string): number {
+		try {
+			if (!this.tableExists(table)) return 0;
+			const row = this.db.prepare(`SELECT COUNT(*) AS n FROM ${this.assertVecTableQ(table)}`).get() as { n: number };
+			return row.n;
+		} catch {
+			return 0;
+		}
 	}
 
-	private ensureVecTable(dim: number): void {
-		if (this.dim === dim) return;
-		if (this.dim !== null && this.dim !== dim) {
-			this.dropVecTable();
+	/** Per-table vector counts for every partition present (default included). */
+	partitionCounts(): Record<string, number> {
+		const out: Record<string, number> = {};
+		for (const table of this.vecTables()) out[table] = this.partitionCount(table);
+		return out;
+	}
+
+	private assertVecTableQ(table: string): string {
+		this.assertVecTable(table);
+		return table;
+	}
+
+	private dropVecTable(table: string): void {
+		this.assertVecTable(table);
+		this.db.exec(`DROP TABLE IF EXISTS ${table}`);
+		if (table === DEFAULT_VEC_TABLE) {
+			// The vec rows are keyed to chunks.rowid; without the metadata wipe a
+			// recreated table would silently miss every previously indexed chunk.
+			this.db.exec("DELETE FROM chunks");
+			this.db.exec("DELETE FROM chunk_compressions");
+			this.dim = null;
 		}
+	}
+
+	/** Generalised ensureVecTable: creates `table` at `dim`, rebuilding it on a mismatch. */
+	private ensureVecTable(table: string, dim: number): void {
+		this.assertVecTable(table);
+		if (table === DEFAULT_VEC_TABLE && this.dim === dim) return;
+		const declared = this.declaredVecDimFor(table);
+		if (declared !== null && declared === dim) {
+			if (table === DEFAULT_VEC_TABLE) this.dim = dim;
+			return;
+		}
+		if (declared !== null && declared !== dim) this.dropVecTable(table);
 		this.db.exec(
-			`CREATE VIRTUAL TABLE IF NOT EXISTS chunks_vec USING vec0(embedding float[${dim}] distance_metric=cosine)`,
+			`CREATE VIRTUAL TABLE IF NOT EXISTS ${table} USING vec0(embedding float[${dim}] distance_metric=cosine)`,
 		);
 		// IF NOT EXISTS cannot upgrade an existing table to a new dimension:
-		// when this.dim was null (empty stale table), the CREATE above is a
-		// no-op and the table still declares the OLD dim. Verify against the
+		// when the declared dim was null (empty stale table), the CREATE above is
+		// a no-op and the table still declares the OLD dim. Verify against the
 		// DDL and rebuild, or the first insert below throws and every future
 		// run dies the same way (the loop that motivated this check).
-		const declared = this.declaredVecDim();
-		if (declared !== null && declared !== dim) {
-			this.dropVecTable();
-			this.db.exec(
-				`CREATE VIRTUAL TABLE chunks_vec USING vec0(embedding float[${dim}] distance_metric=cosine)`,
-			);
+		const after = this.declaredVecDimFor(table);
+		if (after !== null && after !== dim) {
+			this.dropVecTable(table);
+			this.db.exec(`CREATE VIRTUAL TABLE ${table} USING vec0(embedding float[${dim}] distance_metric=cosine)`);
 		}
-		this.dim = dim;
+		if (table === DEFAULT_VEC_TABLE) this.dim = dim;
 	}
 
 	private chunkToRow(chunk: Chunk): (string | number | null)[] {
@@ -185,11 +275,29 @@ export class VectorStore {
 		return chunk;
 	}
 
-	ingest(chunks: Chunk[]): void {
+	/**
+	 * Ingest chunks, routing each one to the vector table of the model it was
+	 * embedded with. The model comes from `chunk.metadata.embedding_model`
+	 * (CHUNK_MODEL_META, stamped by the pipeline); chunks without it go to the
+	 * default partition. A chunk re-ingested under another model therefore
+	 * moves tables without leaving a stale row behind: every partition table
+	 * loses the chunk's rowid first, then exactly one table gains the vector.
+	 */
+	ingest(chunks: Chunk[], opts: { defaultModel?: string } = {}): void {
 		if (chunks.length === 0) return;
 		const valid = chunks.filter((c) => c.embedding && c.embedding.length > 0);
 		if (valid.length === 0) return;
-		this.ensureVecTable(valid[0]!.embedding!.length);
+		// One table per distinct model, so each table is created at its own dim.
+		const byTable = new Map<string, Chunk[]>();
+		for (const chunk of valid) {
+			const table = this.vecTableForChunk(chunk, opts.defaultModel);
+			const list = byTable.get(table);
+			if (list) list.push(chunk);
+			else byTable.set(table, [chunk]);
+		}
+		for (const [table, list] of byTable) {
+			this.ensureVecTable(table, list[0]!.embedding!.length);
+		}
 
 		const upsert = this.db.prepare(`
 			INSERT INTO chunks (id, content, chunk_type, file_path, start_line, end_line, language, modified_ts)
@@ -203,35 +311,67 @@ export class VectorStore {
 				language = excluded.language,
 				modified_ts = excluded.modified_ts
 		`);
-		const delVec = this.db.prepare("DELETE FROM chunks_vec WHERE rowid = (SELECT rowid FROM chunks WHERE id = ?)");
-		const insVec = this.db.prepare(
-			"INSERT INTO chunks_vec(rowid, embedding) SELECT rowid, ? FROM chunks WHERE id = ?",
+		// Delete the chunk's old vector from EVERY partition (a file that moved
+		// from the default model to a partition must not stay searchable under
+		// both), then insert into its own table only.
+		const tables = this.vecTables();
+		const delVecs = tables.map((t) =>
+			this.db.prepare(`DELETE FROM ${this.assertVecTableQ(t)} WHERE rowid = (SELECT rowid FROM chunks WHERE id = ?)`),
 		);
+		const insVec = (table: string) =>
+			this.db.prepare(`INSERT INTO ${this.assertVecTableQ(table)}(rowid, embedding) SELECT rowid, ? FROM chunks WHERE id = ?`);
 
-		const run = immediateTransaction(this.db, (items: Chunk[]) => {
-			for (const chunk of items) {
-				// The scalar-subquery delete is a rowid seek on vec0. It must run
-				// BEFORE the upsert: a re-ingested id keeps its rowid (ON CONFLICT DO
-				// UPDATE), and two vectors under one rowid is an error.
-				delVec.run(chunk.id);
-				upsert.run(...this.chunkToRow(chunk));
-				insVec.run(serializeVec(chunk.embedding!), chunk.id);
+		const run = immediateTransaction(this.db, (groups: [string, Chunk[]][]) => {
+			for (const [table, items] of groups) {
+				const ins = insVec(table);
+				for (const chunk of items) {
+					// The scalar-subquery delete is a rowid seek on vec0. It must run
+					// BEFORE the upsert: a re-ingested id keeps its rowid (ON CONFLICT DO
+					// UPDATE), and two vectors under one rowid is an error.
+					for (const del of delVecs) del.run(chunk.id);
+					upsert.run(...this.chunkToRow(chunk));
+					ins.run(serializeVec(chunk.embedding!), chunk.id);
+				}
 			}
 		});
-		run(valid);
+		run([...byTable]);
 	}
 
-	search(queryEmbedding: readonly number[], topK = 10, filters?: { filePath?: string }): Chunk[] {
-		if (this.dim === null) return [];
+	/**
+	 * Partition table a chunk's vectors belong in. A chunk stamped with the
+	 * DEFAULT model (or with no model at all) lives in `chunks_vec`; only a
+	 * different model gets its own table. Tables are per MODEL, not per glob,
+	 * so two partitions naming the same model share one table.
+	 *
+	 * `defaultModel` is the model the default partition was embedded with —
+	 * the store learns it from the first chunk that carries it explicitly via
+	 * `ingest(chunks, { defaultModel })`. When omitted, a chunk whose stamped
+	 * model has no table yet is treated as the default (zero-partition legacy
+	 * behaviour: everything goes to chunks_vec, as before issue #55).
+	 */
+	private vecTableForChunk(chunk: Chunk, defaultModel: string | undefined): string {
+		const model = chunk.metadata[CHUNK_MODEL_META];
+		if (typeof model !== "string" || model === "" || model === defaultModel) return DEFAULT_VEC_TABLE;
+		return partitionTableName(model);
+	}
+
+	/**
+	 * KNN search. Without `table` this queries the default partition only —
+	 * the historical behaviour. A partition table name selects that partition;
+	 * its dimension is implied by the query embedding.
+	 */
+	search(queryEmbedding: readonly number[], topK = 10, filters?: VecSearchFilters, table = DEFAULT_VEC_TABLE): Chunk[] {
+		if (table === DEFAULT_VEC_TABLE ? this.dim === null : !this.tableExists(table)) return [];
 		try {
 			const q = serializeVec(queryEmbedding);
+			const vecTable = this.assertVecTableQ(table);
 			let rows: Record<string, unknown>[];
 			if (filters?.filePath !== undefined) {
 				rows = this.db
 					.prepare(
 						`SELECT c.id, c.content, c.chunk_type, c.file_path, c.start_line, c.end_line, c.language,
 						        c.modified_ts, v.distance
-						 FROM chunks_vec v
+						 FROM ${vecTable} v
 						 JOIN chunks c ON c.rowid = v.rowid
 						 WHERE v.embedding MATCH ? AND k = ? AND c.file_path = ?
 						 ORDER BY v.distance`,
@@ -243,7 +383,7 @@ export class VectorStore {
 					.prepare(
 						`SELECT c.id, c.content, c.chunk_type, c.file_path, c.start_line, c.end_line, c.language,
 						        c.modified_ts, v.distance
-						 FROM chunks_vec v
+						 FROM ${vecTable} v
 						 JOIN chunks c ON c.rowid = v.rowid
 						 WHERE v.embedding MATCH ? AND k = ?
 						 ORDER BY v.distance`,
@@ -256,45 +396,54 @@ export class VectorStore {
 		}
 	}
 
+	/** True when a partition table exists with its own DDL (never creates it). */
+	hasPartition(table: string): boolean {
+		return table === DEFAULT_VEC_TABLE ? this.vecTableExists() : this.tableExists(table);
+	}
+
 	deleteByFile(filePath: string): void {
 		this.deleteByFiles([filePath]);
 	}
 
-deleteByFiles(filePaths: string[]): void {
-	if (filePaths.length === 0) return;
-	// Only touch the vec table when it exists: on a virgin index there is no
-	// chunks_vec yet and prepare() would throw.
-	const hasVec = this.vecTableExists();
-	const run = immediateTransaction(this.db, (batches: string[][]) => {
-		for (const batch of batches) {
-			// Prepared PER BATCH. These statements used to be prepared once, with a
-			// placeholder for every path, and then run once per batch of 500: with
-			// more than one batch SQLite rejected every batch but the last ("Too few
-			// parameter values were provided"). Nothing deleted more than 500 paths
-			// in one call until a new default-ignore rule pruned 4,827 files at once,
-			// which then failed the whole run at the prune step.
-			const placeholders = batch.map(() => "?").join(",");
-			// Collect the rowids first, then delete by an inlined literal list:
-			// each value is a rowid seek on vec0, where `rowid IN (subquery)`
-			// scans every stored vector. Inlined, not bound: a JS number binds
-			// as REAL and vec0 rejects it.
-			if (hasVec) {
-				const rids = (
-					this.db.prepare(`SELECT rowid FROM chunks WHERE file_path IN (${placeholders})`).all(...batch) as { rowid: number }[]
-				).map((r) => Number(r.rowid));
-				if (rids.length > 0 && rids.every((r) => Number.isSafeInteger(r))) {
-					for (const group of batchedParams(rids)) {
-						this.db.prepare(`DELETE FROM chunks_vec WHERE rowid IN (${group.join(",")})`).run();
+	deleteByFiles(filePaths: string[]): void {
+		if (filePaths.length === 0) return;
+		// Only touch vec tables that exist: on a virgin index there is no
+		// chunks_vec yet and prepare() would throw. Every partition is in the
+		// list, so a file's vectors leave ALL of them, whichever model it was
+		// last embedded with.
+		const vecTables = this.vecTables();
+		const run = immediateTransaction(this.db, (batches: string[][]) => {
+			for (const batch of batches) {
+				// Prepared PER BATCH. These statements used to be prepared once, with a
+				// placeholder for every path, and then run once per batch of 500: with
+				// more than one batch SQLite rejected every batch but the last ("Too few
+				// parameter values were provided"). Nothing deleted more than 500 paths
+				// in one call until a new default-ignore rule pruned 4,827 files at once,
+				// which then failed the whole run at the prune step.
+				const placeholders = batch.map(() => "?").join(",");
+				// Collect the rowids first, then delete by an inlined literal list:
+				// each value is a rowid seek on vec0, where `rowid IN (subquery)`
+				// scans every stored vector. Inlined, not bound: a JS number binds
+				// as REAL and vec0 rejects it.
+				if (vecTables.length > 0) {
+					const rids = (
+						this.db.prepare(`SELECT rowid FROM chunks WHERE file_path IN (${placeholders})`).all(...batch) as { rowid: number }[]
+					).map((r) => Number(r.rowid));
+					if (rids.length > 0 && rids.every((r) => Number.isSafeInteger(r))) {
+						for (const table of vecTables) {
+							for (const group of batchedParams(rids)) {
+								this.db.prepare(`DELETE FROM ${this.assertVecTableQ(table)} WHERE rowid IN (${group.join(",")})`).run();
+							}
+						}
 					}
 				}
+				this.db
+					.prepare(`DELETE FROM chunk_compressions WHERE chunk_id IN (SELECT id FROM chunks WHERE file_path IN (${placeholders}))`)
+					.run(...batch);
+				this.db.prepare(`DELETE FROM chunks WHERE file_path IN (${placeholders})`).run(...batch);
 			}
-			this.db
-				.prepare(`DELETE FROM chunk_compressions WHERE chunk_id IN (SELECT id FROM chunks WHERE file_path IN (${placeholders}))`)
-				.run(...batch);
-			this.db.prepare(`DELETE FROM chunks WHERE file_path IN (${placeholders})`).run(...batch);
-		}
-	});
-	run([...batchedParams(filePaths)]);
+		});
+		run([...batchedParams(filePaths)]);
 	}
 	getCachedCompression(chunkId: string, level: string): string | null {
 		try {
@@ -354,17 +503,19 @@ deleteByFiles(filePaths: string[]): void {
 		}
 	}
 
+	/** Drop every partition table and the chunk rows they were linked to. */
 	clear(): void {
 		try {
-			this.db.exec("DELETE FROM chunks");
-			this.db.exec("DELETE FROM chunk_compressions");
-			if (this.vecTableExists()) {
-				this.db.exec("DROP TABLE IF EXISTS chunks_vec");
-				this.dim = null;
-			}
+			for (const table of this.vecTables()) this.dropVecTable(table);
 		} catch {
 			// ignore
 		}
+	}
+
+	/** Issue #55: drop ONE partition table (not the default) without touching chunk rows. */
+	dropVecPartition(table: string): void {
+		if (table === DEFAULT_VEC_TABLE) throw new Error("refusing to drop the default partition via dropVecPartition");
+		this.dropVecTable(table);
 	}
 
 	getById(chunkId: string): Chunk | null {

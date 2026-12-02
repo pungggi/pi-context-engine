@@ -5,6 +5,7 @@
 import type { Chunk } from "../types.js";
 import type { LocalBackend } from "../storage/local-backend.js";
 import type { Embedder } from "../indexer/embedder.js";
+import { DEFAULT_VEC_TABLE } from "../indexer/model-resolver.js";
 import { parseContextHeaderUnit } from "../indexer/context-header.js";
 import { ftsQueryTokens } from "../storage/fts-store.js";
 import { ConfidenceScorer } from "./confidence.js";
@@ -79,6 +80,14 @@ export interface RetrieveOptions {
 export class HybridRetriever {
 	private backend: LocalBackend;
 	private embedder: Embedder;
+	/**
+	 * Issue #55: extra embedding partitions, keyed by their vector table.
+	 * The default embedder above serves the default `chunks_vec` table; each
+	 * entry here is queried with its own model and its results fused as a
+	 * separate ranked list. Empty partitions cost nothing (a cheap COUNT
+	 * gate, no query embedding).
+	 */
+	private partitionEmbedders: Map<string, Embedder>;
 	private scorer = new ConfidenceScorer();
 	private parser = new QueryParser();
 	private expandContext: boolean;
@@ -88,13 +97,45 @@ export class HybridRetriever {
 	constructor(
 		backend: LocalBackend,
 		embedder: Embedder,
-		options: { expandContext?: boolean; autoElaborate?: boolean; reranker?: RerankerLike | null } = {},
+		options: {
+			expandContext?: boolean;
+			autoElaborate?: boolean;
+			reranker?: RerankerLike | null;
+			/** Issue #55: partition table → embedder for that partition's model. */
+			partitionEmbedders?: Map<string, Embedder>;
+		} = {},
 	) {
 		this.backend = backend;
 		this.embedder = embedder;
+		this.partitionEmbedders = options.partitionEmbedders ?? new Map();
 		this.expandContext = options.expandContext ?? true;
 		this.autoElaborate = options.autoElaborate ?? false;
 		this.reranker = options.reranker ?? null;
+	}
+
+	/**
+	 * Issue #55: every vector search this query needs — the default list plus
+	 * one per NON-EMPTY partition table — each embedded with its own model.
+	 * Returns one ranked list per partition (empty lists are omitted). The
+	 * per-table COUNT is a cheap sqlite aggregate, so a configured partition
+	 * with no vectors adds no query latency and no embed call.
+	 */
+	private async vectorLists(query: string, topK: number, filters?: { filePath?: string }): Promise<Chunk[][]> {
+		const lists: Chunk[][] = [];
+		const seenTables = new Set<string>();
+		for (const [table, embedder] of [[DEFAULT_VEC_TABLE, this.embedder] as const, ...this.partitionEmbedders]) {
+			if (seenTables.has(table)) continue;
+			seenTables.add(table);
+			if (table !== DEFAULT_VEC_TABLE && this.backend.vecPartitionCount(table) === 0) continue;
+			try {
+				const embedding = await embedder.embedQuery(query);
+				const hits = this.backend.vectorSearch(embedding, topK, filters, table);
+				if (hits.length > 0) lists.push(hits);
+			} catch {
+				// a partition whose model fails to load must not take the query down
+			}
+		}
+		return lists;
 	}
 
 	async retrieve(query: string, options: RetrieveOptions = {}): Promise<Chunk[]> {
@@ -104,9 +145,15 @@ export class HybridRetriever {
 		const marginalRatio = options.marginalRatio ?? 0;
 
 		const parsed = this.parser.parse(query);
-		const queryEmbedding = await this.embedder.embedQuery(query);
 
-		const vectorResults = this.backend.vectorSearch(queryEmbedding, Math.max(topK * 3, 1));
+		// Issue #55: one ranked list per active partition (default + every
+		// non-empty partition table), each embedded with ITS model. They are
+		// fused as separate voters below — the same mechanism the FTS list uses —
+		// so a chunk that two models rank highly accumulates evidence, and a
+		// partition that knows nothing about the query simply contributes no
+		// list. No query routing / "is this a code query" guess.
+		const vectorLists = await this.vectorLists(query, Math.max(topK * 3, 1));
+		const vectorResults = vectorLists.flat();
 		const ftsResults = this.backend.ftsSearch(query, topK * 3);
 		const ftsIds = new Map<string, number>(ftsResults.map((r, i) => [r.id, i]));
 
@@ -114,13 +161,18 @@ export class HybridRetriever {
 		const chunkMap = new Map<string, Chunk>();
 		const seenKeys = new Set<string>();
 
-		vectorResults.forEach((chunk, rank) => {
-			const dedupKey = `${chunk.filePath}:${chunk.startLine}-${chunk.endLine}`;
-			if (seenKeys.has(dedupKey)) return;
-			seenKeys.add(dedupKey);
-			vectorRanks.set(chunk.id, rank);
-			chunkMap.set(chunk.id, chunk);
-		});
+		// Each list contributes its own ranks; the best (lowest) rank per id is kept
+		// for the RRF vote, and the per-list _distance on the chunk rides along.
+		for (const list of vectorLists) {
+			for (const [rank, chunk] of list.entries()) {
+				const dedupKey = `${chunk.filePath}:${chunk.startLine}-${chunk.endLine}`;
+				if (seenKeys.has(dedupKey)) continue;
+				seenKeys.add(dedupKey);
+				const prev = vectorRanks.get(chunk.id);
+				if (prev === undefined || rank < prev) vectorRanks.set(chunk.id, rank);
+				if (!chunkMap.has(chunk.id)) chunkMap.set(chunk.id, chunk);
+			}
+		}
 
 		const ftsOnlyIds = [...ftsIds.keys()].filter((id) => !chunkMap.has(id));
 		if (ftsOnlyIds.length > 0) {
@@ -172,11 +224,13 @@ export class HybridRetriever {
 				const nearMiss = this.backend.getChunksByIds([...ftsIds.keys()].slice(0, 5));
 				const variant = elaborateQuery(query, nearMiss);
 				if (variant) {
-					const variantEmbedding = await this.embedder.embedQuery(variant);
 					const seenRaw = (id: string): boolean => vectorRanks.has(id) || ftsIds.has(id);
-					this.backend.vectorSearch(variantEmbedding, topK * 3).forEach((c, rank) => {
-						if (!seenRaw(c.id) && !elaboratedRanks.has(c.id)) elaboratedRanks.set(c.id, rank);
-					});
+					// Issue #55: the variant is searched in every active partition too.
+					for (const list of await this.vectorLists(variant, topK * 3)) {
+						list.forEach((c, rank) => {
+							if (!seenRaw(c.id) && !elaboratedRanks.has(c.id)) elaboratedRanks.set(c.id, rank);
+						});
+					}
 					this.backend.ftsSearch(variant, topK * 3).forEach((r, i) => {
 						if (!seenRaw(r.id) && !elaboratedRanks.has(r.id)) elaboratedRanks.set(r.id, i);
 					});
@@ -401,7 +455,10 @@ export class HybridRetriever {
 				const topFiles = [...new Set(ranked.slice(0, 3).map((c) => c.filePath))];
 				const relatedFiles = this.backend.getRelatedFilePaths(topFiles);
 				for (const relFp of relatedFiles.slice(0, 2)) {
-					const bonus = this.backend.vectorSearch(queryEmbedding, 2, { filePath: relFp });
+					// Issue #55: the related file lives in exactly one partition; search
+					// every active one with its own model (the others return nothing for
+					// that path) so a bonus chunk comes from whichever table holds it.
+					const bonus = (await this.vectorLists(query, 2, { filePath: relFp })).flat();
 					for (const b of bonus) {
 						const dedupKey = `${b.filePath}:${b.startLine}-${b.endLine}`;
 						if (seenKeys.has(dedupKey)) continue;

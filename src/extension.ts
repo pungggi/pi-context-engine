@@ -770,6 +770,14 @@ export default function contextEngineExtension(pi: ExtensionAPI) {
 			ctx.ui.notify("Warming up embedding model…", "info");
 			const report = await getEngine(ctx.cwd).warmup();
 			const parts = [`${report.backend} ${report.model} (${report.dimension} dims)`];
+			// Issue #53: why the local model was picked (config vs project kind).
+			if (report.resolvedReason === "config") {
+				parts.push("model from config");
+			} else if (report.resolvedReason) {
+				parts.push(
+					`auto: ${report.resolvedReason} project (code ${Math.round((report.codeRatio ?? 0) * 100)}% of files)`,
+				);
+			}
 			if (report.reranker) {
 				parts.push(report.rerankerReady ? `reranker ${report.reranker} ready` : `reranker ${report.reranker} FAILED: ${report.rerankerError}`);
 			}

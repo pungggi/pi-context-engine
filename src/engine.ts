@@ -10,6 +10,8 @@ import { loadConfigForProject, resolveOllamaUrl } from "./config.js";
 import { atomicWriteText, epochSeconds, humaniseRelativeTime, projectStorageDir, sha256Hex } from "./utils.js";
 import { LocalBackend } from "./storage/local-backend.js";
 import { Embedder, selectBackend, resolveEmbedThreads } from "./indexer/embedder.js";
+import { computeProjectProfile, resolveLocalModel, type ProjectProfile, type ResolvedLocalModel } from "./indexer/model-resolver.js";
+import { Manifest } from "./indexer/manifest.js";
 import { HybridRetriever } from "./retrieval/retriever.js";
 import { LocalReranker } from "./retrieval/reranker.js";
 import { assessQuery, type QueryAssessment } from "./retrieval/confidence.js";
@@ -20,7 +22,7 @@ import { SessionCapture } from "./memory/session-capture.js";
 import { drainOne, enqueueSessionRollup, enqueueTurn, type CompressionDeps } from "./memory/compressor.js";
 import { compress, expand, compressWithCounts, DEFAULT_LEVEL } from "./memory/grammar.js";
 import { cosine } from "./memory/extractive.js";
-import { AutomaticIndexFileLimitError, runIndexing, withPipelineLock, type IndexResult } from "./indexer/pipeline.js";
+import { AutomaticIndexFileLimitError, collectProjectRelPaths, runIndexing, withPipelineLock, type IndexResult } from "./indexer/pipeline.js";
 import { runIndexingOffloaded } from "./indexer/offload.js";
 import { acquireIndexLock, readIndexLockState } from "./indexer/index-lock.js";
 import { getModelPricing } from "./pricing.js";
@@ -150,6 +152,11 @@ export interface WarmupReport {
 	backend: string;
 	model: string;
 	dimension: number;
+	/** Issue #53: how the local model was picked — explicit config (incl.
+	 * legacy "local") or the project profile verdict. */
+	resolvedReason?: "config" | "code" | "prose";
+	/** Issue #53: project code-file share behind an auto pick. */
+	codeRatio?: number;
 	/** Present only when retrieval.rerank is "local". */
 	reranker?: string;
 	rerankerReady?: boolean;
@@ -182,6 +189,9 @@ export class ContextEngine {
 		| undefined;
 	private backendInstance: LocalBackend | null = null;
 	private embedderInstance: Embedder | null = null;
+	/** Issue #53: memoized local-model resolution (profile + config), shared
+	 * by getEmbedder and warmup; reset when a reindex changes the model. */
+	private embeddingResolution: ResolvedLocalModel | null = null;
 	private retrieverInstance: HybridRetriever | null = null;
 	private rerankerInstance: LocalReranker | null = null;
 	private compressorInstance: Compressor | null = null;
@@ -233,8 +243,9 @@ export class ContextEngine {
 
 	private async getEmbedder(): Promise<Embedder> {
 		if (!this.embedderInstance) {
+			const resolved = await this.resolveEmbeddingModel();
 			const impl = await selectBackend({
-				model: this.config.embeddingModel,
+				model: resolved.model,
 				ollamaModel: this.config.ollamaEmbedModel,
 				ollamaUrl: resolveOllamaUrl(this.config),
 				threads: resolveEmbedThreads(this.config.indexerEmbedThreads),
@@ -242,6 +253,39 @@ export class ContextEngine {
 			this.embedderInstance = new Embedder(impl);
 		}
 		return this.embedderInstance;
+	}
+
+	/**
+	 * Resolve the LOCAL embedding model for this project (issue #53): the
+	 * manifest profile after the first index, a live walk before it. This is
+	 * the SAME resolveLocalModel the indexing pipeline uses, fed the same
+	 * persisted profile, so the query and index sides can never disagree.
+	 * Pure resolution — no backend init, no model download — so it is safe to
+	 * call from tests and the dashboard.
+	 */
+	async resolveEmbeddingModel(): Promise<ResolvedLocalModel> {
+		if (!this.embeddingResolution) {
+			const wanted = this.config.embeddingModel.trim();
+			const explicit = wanted !== "" && wanted !== "auto";
+			let profile: ProjectProfile | null = null;
+			// An explicit model ignores the profile — skip the manifest read and
+			// the project walk entirely.
+			if (!explicit) {
+				profile = new Manifest(path.join(this.storageBase, "manifest.json")).embeddingProfile;
+				if (!profile) {
+					try {
+						profile = computeProjectProfile(
+							await collectProjectRelPaths(this.projectDir, this.config),
+							this.config.embeddingCodeRatio,
+						);
+					} catch {
+						profile = null; // unreadable walk: fall back to the prose default
+					}
+				}
+			}
+			this.embeddingResolution = resolveLocalModel({ config: this.config, profile });
+		}
+		return this.embeddingResolution;
 	}
 
 	async getRetriever(): Promise<HybridRetriever> {
@@ -282,6 +326,14 @@ export class ContextEngine {
 			model: embedder.modelName,
 			dimension: embedder.dimension,
 		};
+		// Issue #53: surface why the local model was picked (config vs project
+		// kind) — the report already names the model itself.
+		if (this.embeddingResolution) {
+			report.resolvedReason = this.embeddingResolution.reason;
+			if (this.embeddingResolution.reason !== "config") {
+				report.codeRatio = this.embeddingResolution.codeRatio;
+			}
+		}
 		const reranker = this.getReranker();
 		if (reranker) {
 			report.reranker = reranker.model;
@@ -575,6 +627,18 @@ export class ContextEngine {
 		// R7: graph edges changed → refresh the PageRank prior and force the
 		// retriever to pick it up on the next query.
 		this.retrieverInstance = null;
+		// Issue #53: an auto model change (project profile flipped, config
+		// override) re-embedded the index with a different model; drop the
+		// memoized query embedder so the next search embeds in the NEW space
+		// instead of silently degrading against the old one. Injected test
+		// runtimes are never reset (they are the seam tests rely on).
+		if (!this.injectedRuntime && this.embedderInstance) {
+			const manifestModel = new Manifest(path.join(this.storageBase, "manifest.json")).embeddingModel;
+			if (manifestModel !== null && manifestModel !== this.embedderInstance.modelName) {
+				this.embedderInstance = null;
+				this.embeddingResolution = null;
+			}
+		}
 		if (offloaded) {
 			// The worker recomputed both priors and checkpointed through its own
 			// connections; this thread only drops what it cached. Never opens a

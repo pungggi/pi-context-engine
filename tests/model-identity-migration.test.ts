@@ -17,8 +17,9 @@ import { ContextEngine } from "../src/engine.js";
 import { Embedder } from "../src/indexer/embedder.js";
 import { defaultConfig, type Config } from "../src/config.js";
 import { LocalBackend } from "../src/storage/local-backend.js";
+import { computeProjectProfile } from "../src/indexer/model-resolver.js";
 import { projectStorageDir } from "../src/utils.js";
-import { makeTempDir, rmrf, writeFiles, FakeEmbeddingBackend } from "./helpers.js";
+import { makeFakeEmbedder, makeTempDir, rmrf, writeFiles, FakeEmbeddingBackend } from "./helpers.js";
 
 const dirs: string[] = [];
 const engines: ContextEngine[] = [];
@@ -32,6 +33,12 @@ const FILES = {
 	"src/a.ts": "export function alphaOne(x: number): number {\n  return x + 1;\n}\n",
 	"src/b.ts": "export function betaTwo(x: number): number {\n  return x + 2;\n}\n",
 	"src/c.ts": "export function gammaThree(x: number): number {\n  return x + 3;\n}\n",
+};
+
+const DOCS = {
+	"docs/a.md": "# Alpha\n\nAlpha is the first letter.\n",
+	"docs/b.md": "# Beta\n\nBeta is the second letter.\n",
+	"docs/c.md": "# Gamma\n\nGamma is the third letter.\n",
 };
 
 function fakeEmbedder(modelName: string, dim = 32): Embedder {
@@ -102,18 +109,6 @@ describe("issue #53: same-dim model swap forces a full reindex", () => {
 		expect(manifest.embedding_dim).toBe(32);
 	});
 
-	it("per-file model identity is recorded alongside the content hash", async () => {
-		const s = setup();
-		const engine = makeEngine(s, fakeEmbedder(MODEL_A));
-		await engine.reindex({ full: true });
-		const fileModels = readManifest(s).file_models as Record<string, string>;
-		expect(fileModels).toEqual({
-			"src/a.ts": MODEL_A,
-			"src/b.ts": MODEL_A,
-			"src/c.ts": MODEL_A,
-		});
-	});
-
 	it("a legacy manifest (no embedding_model) reads as the local default", async () => {
 		const s = setup();
 		// First run under the legacy default model (MiniLM, 64-dim fake).
@@ -122,11 +117,12 @@ describe("issue #53: same-dim model swap forces a full reindex", () => {
 		await engine1.shutdown();
 
 		// Strip model identity exactly like a 0.13.3 manifest: no
-		// embedding_model, no file_models.
+		// embedding_model, no file_models, no embedding_profile.
 		const manifestPath = s.manifestPath();
 		const raw = JSON.parse(fs.readFileSync(manifestPath, "utf-8")) as Record<string, unknown>;
 		delete raw.embedding_model;
 		delete raw.file_models;
+		delete raw.embedding_profile;
 		fs.writeFileSync(manifestPath, JSON.stringify(raw));
 
 		// Same legacy model: no migration, nothing re-indexed.
@@ -140,6 +136,65 @@ describe("issue #53: same-dim model swap forces a full reindex", () => {
 		const engine3 = makeEngine(s, fakeEmbedder(MODEL_B, 64));
 		const swapped = await engine3.reindex({});
 		expect(swapped.indexed).toBe(3);
+	});
+});
+
+describe("issue #53: project profile persists and drives auto", () => {
+	it("a .ts-only tree records a code profile; a .md-only tree a prose profile", async () => {
+		for (const [files, kind] of [
+			[FILES, "code"],
+			[DOCS, "prose"],
+		] as const) {
+			const s = setup(files);
+			const engine = makeEngine(s, makeFakeEmbedder());
+			await engine.reindex({ full: true });
+			const profile = readManifest(s).embedding_profile as Record<string, unknown>;
+			expect(profile.kind, `${kind} tree`).toBe(kind);
+			if (kind === "code") expect(profile.codeFiles).toBe(3);
+			else expect(profile.proseFiles).toBe(3);
+		}
+	});
+
+	it("per-file model identity is recorded alongside the content hash", async () => {
+		const s = setup();
+		const engine = makeEngine(s, fakeEmbedder(MODEL_A));
+		await engine.reindex({ full: true });
+		const fileModels = readManifest(s).file_models as Record<string, string>;
+		expect(fileModels).toEqual({
+			"src/a.ts": MODEL_A,
+			"src/b.ts": MODEL_A,
+			"src/c.ts": MODEL_A,
+		});
+	});
+
+	it("the query side resolves the same model the index would pick (engine ↔ pipeline agreement)", async () => {
+		// Pipeline side: index a .ts-only tree (with an injected fake embedder,
+		// so no network), which persists the code profile in the manifest.
+		const s = setup(FILES);
+		const engine = makeEngine(s, makeFakeEmbedder());
+		await engine.reindex({ full: true });
+
+		// Query side: a second engine WITHOUT an injected embedder resolves
+		// purely (manifest profile + the same resolveLocalModel the pipeline
+		// uses). No backend init, no download — resolution only.
+		const queryEngine = new ContextEngine({ projectDir: s.projectDir, config: s.config });
+		engines.push(queryEngine);
+		const resolved = await queryEngine.resolveEmbeddingModel();
+		expect(resolved.model).toBe(s.config.embeddingCodeModel);
+		expect(resolved.reason).toBe("code");
+		expect(resolved.codeRatio).toBe(1);
+	});
+
+	it("a fresh project (no manifest) resolves from a live walk, matching the pipeline's own profile", async () => {
+		const s = setup(FILES);
+		const queryEngine = new ContextEngine({ projectDir: s.projectDir, config: s.config });
+		engines.push(queryEngine);
+		const resolved = await queryEngine.resolveEmbeddingModel();
+		// The pipeline computes the profile from the same walk:
+		expect(resolved.reason).toBe("code");
+		const pipelineProfile = computeProjectProfile(Object.keys(FILES), s.config.embeddingCodeRatio);
+		expect(pipelineProfile.kind).toBe("code");
+		expect(resolved.model).toBe(s.config.embeddingCodeModel);
 	});
 });
 

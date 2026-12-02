@@ -14,6 +14,8 @@ import { chunkProse, extractDocLinkTargets, isProseLanguage, proseHasStructure }
 import { chunkSemanticProse } from "./semantic-chunker.js";
 import { applyContextHeaderToChunk, stripContextHeader } from "./context-header.js";
 import { Embedder, selectBackend, resolveEmbedThreads, DEFAULT_LOCAL_MODEL, DEFAULT_OLLAMA_MODEL } from "./embedder.js";
+import { computeProjectProfile, resolveLocalModel, type ProjectProfile } from "./model-resolver.js";
+import { LANGUAGE_MAP } from "./languages.js";
 import { EmbeddingCache } from "./embedding-cache.js";
 import { Manifest, CURRENT_SCHEMA_VERSION } from "./manifest.js";
 import { loadIgnorePatterns, matchesAny } from "./ignorefile.js";
@@ -57,63 +59,6 @@ const SKIP_EXTENSIONS = new Set([
 	// Source maps
 	".map",
 ]);
-
-const LANGUAGE_MAP: Record<string, string> = {
-	".py": "python",
-	".js": "javascript",
-	".ts": "typescript",
-	".jsx": "javascript",
-	".tsx": "tsx",
-	".mjs": "javascript",
-	".cjs": "javascript",
-	".md": "markdown",
-	".markdown": "markdown",
-	".mdx": "markdown",
-	".php": "php",
-	".html": "html",
-	".htm": "html",
-	".css": "css",
-	".scss": "css",
-	".less": "css",
-	".json": "json",
-	".yaml": "yaml",
-	".yml": "yaml",
-	".toml": "toml",
-	".sh": "bash",
-	".bash": "bash",
-	".zsh": "bash",
-	".rb": "ruby",
-	".go": "go",
-	".rs": "rust",
-	".java": "java",
-	".c": "c",
-	".cpp": "cpp",
-	".h": "c",
-	".hpp": "cpp",
-	".swift": "swift",
-	".kt": "kotlin",
-	".kts": "kotlin",
-	".sql": "sql",
-	".graphql": "graphql",
-	".gql": "graphql",
-	".proto": "protobuf",
-	".xml": "xml",
-	".lua": "lua",
-	".ex": "elixir",
-	".exs": "elixir",
-	".erl": "erlang",
-	".hs": "haskell",
-	".scala": "scala",
-	".dart": "dart",
-	".vue": "vue",
-	".svelte": "svelte",
-	".pl": "perl",
-	".cs": "csharp",
-	".fs": "fsharp",
-	".zig": "zig",
-	".tf": "terraform",
-	".hcl": "hcl",
-};
 
 /** Skip any single file larger than this — protects from OOM on log dumps. */
 const MAX_FILE_BYTES = 2 * 1024 * 1024;
@@ -287,6 +232,24 @@ function* iterProjectFiles(
 		}
 	};
 	yield* walk(walkRoot);
+}
+
+/**
+ * Project-relative file list under the same policy runIndexing walks
+ * (indexer.ignore, root-only ignore, .cceignore, secret files). Input for
+ * the auto embedding model's project profile when no manifest exists yet
+ * (engine query side, issue #53) — pure walk, no file reads.
+ */
+export async function collectProjectRelPaths(projectDir: string, config: Config): Promise<string[]> {
+	const ignoreSet = new Set(config.indexerIgnore);
+	const rootIgnoreSet = new Set(ROOT_ONLY_IGNORE);
+	const files = await collectProjectFiles(
+		iterProjectFiles(projectDir, projectDir, ignoreSet, rootIgnoreSet, {
+			redactSecrets: config.indexerRedactSecrets,
+			cceignorePatterns: loadIgnorePatterns(projectDir),
+		}),
+	);
+	return files.map((f) => path.relative(projectDir, f).replace(/\\/g, "/"));
 }
 
 /**
@@ -733,6 +696,25 @@ async function runIndexingLocked(
 	}
 	if (languages.size > 0) await warmupLanguages(languages);
 
+	// ── Issue #53: project profile for the auto embedding model ─────────
+	// Pure function over the walk we already paid for; persisted in the
+	// manifest so the query side (engine.getEmbedder) resolves the same
+	// model without re-walking. Recomputed on every full walk, so a project
+	// that changes kind (docs → code) flips the model on its next run; the
+	// model-identity migration gate then forces the reindex.
+	let profile: ProjectProfile | null = manifest.embeddingProfile;
+	if (targetPath === null && fileList.length > 0) {
+		profile = computeProjectProfile(
+			fileList.map((f) => path.relative(projectDir, f).replace(/\\/g, "/")),
+			config.embeddingCodeRatio,
+		);
+		manifest.embeddingProfile = profile;
+	} else if (!profile && manifest.hasEntries) {
+		// Targeted run before any profile was stored: manifest entries are a
+		// good-enough proxy for the file mix.
+		profile = computeProjectProfile(Object.keys(manifest.fileEntries), config.embeddingCodeRatio);
+	}
+
 	// R7: every rel path this run touches (changed or not) plus everything
 	// already indexed forms the resolution universe for import specifiers.
 	const knownFiles = new Set<string>(Object.keys(manifest.fileEntries));
@@ -758,12 +740,24 @@ async function runIndexingLocked(
 	};
 	const ensureEmbedder = async (): Promise<{ embedder: Embedder; cache: EmbeddingCache }> => {
 		if (!holders.embedder) {
+			// Issue #53: ONE resolver for query and index sides — the model id
+			// passed to the backend picker is always the resolved one, never
+			// "auto"/"local". When Ollama wins the backend race the resolved local
+			// model is simply unused (Ollama path unchanged).
+			const resolved = resolveLocalModel({ config, profile });
 			const backendImpl = await selectBackend({
-				model: config.embeddingModel,
+				model: resolved.model,
 				ollamaModel: config.ollamaEmbedModel,
 				ollamaUrl: resolveOllamaUrl(config),
 				threads: resolveEmbedThreads(config.indexerEmbedThreads),
 			});
+			if (backendImpl.name === "local" && resolved.reason !== "config") {
+				log?.(
+					`  [embedding] auto -> ${backendImpl.modelName} (code ${Math.round(resolved.codeRatio * 100)}% ${
+						profile?.kind === "code" ? "≥" : "<"
+				} ${Math.round(config.embeddingCodeRatio * 100)}%)`,
+				);
+			}
 			holders.embedder = new Embedder(backendImpl);
 		}
 		if (!holders.cache) {
@@ -838,9 +832,9 @@ async function runIndexingLocked(
 				// the pointer so the next full run re-fetches those commits too.
 				manifest.lastGitSha = null;
 				// Targeted runs walk one subtree, so clearEntries alone would leave
-			// the untouched siblings' old-model vectors searchable — a mixed-model
-			// index until the next full run. Wipe their rows so the index stays
-			// consistent (empty beats mixed). Full runs re-index everything anyway,
+				// the untouched siblings' old-model vectors searchable — a mixed-model
+				// index until the next full run. Wipe their rows so the index stays
+				// consistent (empty beats mixed). Full runs re-index everything anyway,
 				// and dim changes already rebuild the vec table.
 				if (modelChanged && !dimChanged && targetPath !== null && preMigrationPaths.length > 0) {
 					backend.deleteByFiles(preMigrationPaths);

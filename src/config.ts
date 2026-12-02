@@ -40,6 +40,10 @@ export const DEFAULT_IGNORE: string[] = [
 	".idea", ".vscode", ".vs",
 	// Coverage / test artifacts
 	"coverage", ".coverage", "htmlcov", ".nyc_output",
+	// Test-runner downloads: a complete VS Code build per version
+	// (@vscode/test-electron). Thousands of bundled files that are not the
+	// project's code; on one extension repo they were 98 % of the index.
+	".vscode-test",
 	// OS files
 	".DS_Store",
 	// Compiled / generated

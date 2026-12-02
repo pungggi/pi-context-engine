@@ -14,6 +14,7 @@ import { spawn } from "node:child_process";
 import { ContextEngine, isPceConfig } from "./engine.js";
 import { BOOTSTRAP_CUSTOM_TYPE, createBootstrapReinjector } from "./bootstrap-reinject.js";
 import { applyContextSearchGuidance } from "./guidance.js";
+import { createRepeatGuard, summarizeErrors, WATCH_WARNING_REPEAT_MS } from "./notify.js";
 import { ProjectWatcher } from "./indexer/watcher.js";
 import { AutomaticIndexFileLimitError } from "./indexer/pipeline.js";
 import { DashboardServer } from "./dashboard/server.js";
@@ -113,6 +114,10 @@ export default function contextEngineExtension(pi: ExtensionAPI) {
 	let watcher: ProjectWatcher | null = null;
 	let watcherKickPending = false;
 	let watcherNotify: ((msg: string, level: "info" | "warning") => void) | undefined;
+	/** Swallows an unchanged watcher warning for WATCH_WARNING_REPEAT_MS. While a
+	 *  cause persists every tick re-runs the same failure (same files, same worker
+	 *  lookup); one toast per cause is what the user can act on. */
+	const watcherWarning = createRepeatGuard(WATCH_WARNING_REPEAT_MS);
 
 	/**
 	 * Read-only web dashboard (config `dashboard.port`, 0 = free port). Owned
@@ -139,28 +144,35 @@ export default function contextEngineExtension(pi: ExtensionAPI) {
 			return;
 		}
 		indexInFlight = true;
+		// The fallback and error warnings below fire once per RUN, and a watcher run
+		// repeats as long as its cause does. Show an unchanged warning once.
+		const warnOnce = (text: string): void => {
+			if (notify && watcherWarning(text)) notify(text, "warning");
+		};
 		void eng
 			.reindex({
 				automatic: true,
 				// The worker thread proved unusable in this session: every later run
 				// indexes on pi's own thread, which the user should know about once.
-				onFallback: (reason) => notify?.(`Context index: ${reason}`, "warning"),
+				onFallback: (reason) => warnOnce(`Context index: ${reason}`),
 			})
 			.then((result) => {
 				// Per-file chunking/read failures RESOLVE in result.errors — mirroring
 				// kickBackgroundIndex, surface them or affected files go stale silently.
+				// The digest carries the first reason: a bare count ("hit 505 error(s)")
+				// told the user how much went wrong and not what.
 				if (engine !== eng || !notify) return; // session moved on
 				if (result.errors.length > 0) {
-					notify(`Context index: watcher reindex hit ${result.errors.length} error(s)`, "warning");
+					warnOnce(`Context index: watcher reindex hit ${summarizeErrors(result.errors)}`);
 				}
 			})
 			.catch((err: unknown) => {
 				if (engine !== eng) return;
 				if (err instanceof AutomaticIndexFileLimitError) {
 					pauseAutomaticIndexing(eng, err, notify);
-				} else if (notify) {
+				} else {
 					const detail = (err instanceof Error ? err.message : String(err)).slice(0, 240);
-					notify(`Context index: watcher reindex failed (${detail})`, "warning");
+					warnOnce(`Context index: watcher reindex failed (${detail})`);
 				}
 			})
 			.finally(() => {
@@ -269,7 +281,7 @@ export default function contextEngineExtension(pi: ExtensionAPI) {
 					// autoIndexOnce un-consumed its one-shot, so a later kick retries.
 					notify(`Context index: another session is indexing ${eng.projectName} — skipping this run`, "info");
 				} else if (result.errors.length > 0) {
-					notify(`Context index: background index hit ${result.errors.length} error(s)`, "warning");
+					notify(`Context index: background index hit ${summarizeErrors(result.errors)}`, "warning");
 				} else if (result.indexed > 0) {
 					notify(`Context index updated: ${result.indexed} file(s), ${result.chunks} chunk(s)`, "info");
 				} else if (announcedStart) {
@@ -849,6 +861,8 @@ export default function contextEngineExtension(pi: ExtensionAPI) {
 		bootstrapSent = false;
 		bootstrapReinjector.reset();
 		watcherNotify = ctx.hasUI ? (msg, level) => ctx.ui.notify(msg, level) : undefined;
+		// A new session starts with a clean slate: the same warning is news again.
+		watcherWarning.reset();
 		uiNotify = watcherNotify;
 		uiStatus = ctx.hasUI && typeof ctx.ui.setStatus === "function" ? (key, text) => ctx.ui.setStatus(key, text) : undefined;
 		// (Re)arm the file watcher for this session: fresh notify channel, and

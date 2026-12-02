@@ -252,6 +252,13 @@ interface TsNode {
 	text: string;
 }
 
+/** What `Parser.parse()` returns in web-tree-sitter 0.22. `delete` is optional only
+ * for forward compatibility: every released version needs it called. */
+interface ParsedTree {
+	rootNode: TsNode;
+	delete?(): void;
+}
+
 /** Budget for the R6 module chunk: embed/FTS cap is 5000 chars, leave room for the header. */
 const MODULE_CHUNK_BUDGET_CHARS = 3000;
 
@@ -346,6 +353,26 @@ export class Chunker {
 		this.parserPool.push(p);
 	}
 
+	/**
+	 * Run `use` on the root of one parse and release the tree before returning.
+	 *
+	 * web-tree-sitter 0.22 keeps the C tree on its own WASM heap and never frees
+	 * it from JS: an undeleted tree leaks roughly fifty times the source size
+	 * (a 1.5 MB bundle cost ~75 MB per parse, measured against the module's 2 GB
+	 * ceiling). Each AST file is parsed twice (chunks, then imports), so a run
+	 * over a few hundred bundles exhausted the heap mid-run. tree-sitter then
+	 * aborts, and every later parse fails too, which silently dropped the rest
+	 * of the run from the index (on a VS Code extension project: all of `src/`).
+	 */
+	private withParsedTree<T>(parser: unknown, source: string, use: (root: TsNode) => T): T {
+		const tree = (parser as { parse(s: string): ParsedTree }).parse(source);
+		try {
+			return use(tree.rootNode);
+		} finally {
+			tree.delete?.();
+		}
+	}
+
 	/** Parse + chunk. Returns [] when the language is unsupported (caller falls back). */
 	chunk(source: string, filePath: string, language: string): Chunk[] {
 		const langPromise = loadLanguage(language);
@@ -364,10 +391,11 @@ export class Chunker {
 			// Parse the JS string (not bytes): web-tree-sitter 0.22 rejects a
 			// Uint8Array here, and `node.text` slices UTF-8 correctly, so chunk
 			// content stays intact across multi-byte characters.
-			const tree = (parser as { parse(s: string): { rootNode: TsNode } }).parse(source);
-			const found: Chunk[] = [];
-			this.walk(tree.rootNode, source, filePath, language, found);
-			return dedupeSpans(found);
+			return this.withParsedTree(parser, source, (root) => {
+				const found: Chunk[] = [];
+				this.walk(root, source, filePath, language, found);
+				return dedupeSpans(found);
+			});
 		} finally {
 			this.releaseParser(parser);
 		}
@@ -493,8 +521,7 @@ export class Chunker {
 		const parser = this.acquireParser();
 		try {
 			(parser as { setLanguage(l: unknown): void }).setLanguage(lang);
-			const tree = (parser as { parse(s: string): { rootNode: TsNode } }).parse(source);
-			const units = splitNode(tree.rootNode, source, budget, 0, source.length, null);
+			const units = this.withParsedTree(parser, source, (root) => splitNode(root, source, budget, 0, source.length, null));
 			const merged = mergeUnits(units, source, budget);
 			const chunks: Chunk[] = merged.map((u, i) => {
 				const startLine = offsetToLine(source, u.start);
@@ -518,10 +545,9 @@ export class Chunker {
 		const parser = this.acquireParser();
 		try {
 			(parser as { setLanguage(l: unknown): void }).setLanguage(lang);
-			const tree = (parser as { parse(s: string): { rootNode: TsNode } }).parse(source);
 			const imports: string[] = [];
 			const rawSpecs: string[] = [];
-			this.walkImports(tree.rootNode, language, imports, rawSpecs);
+			this.withParsedTree(parser, source, (root) => this.walkImports(root, language, imports, rawSpecs));
 			return { imports: [...new Set(imports)], rawSpecs: [...new Set(rawSpecs)] };
 		} finally {
 			this.releaseParser(parser);
@@ -786,4 +812,22 @@ export async function warmupLanguages(languages: Iterable<string>): Promise<void
 
 export function isAstLanguage(language: string): boolean {
 	return language in WASM_BY_LANGUAGE;
+}
+
+/**
+ * True for a failure of the tree-sitter WASM runtime itself (an abort inside
+ * the module, or a trap such as `table index is out of bounds`), as opposed
+ * to a problem with one file. After one of these every later parse on the same
+ * runtime fails too, which is why the pipeline stops chunking AST files for
+ * the rest of the run instead of reporting each one.
+ *
+ * web-tree-sitter 0.22 is built without -sASSERTIONS, so an abort carries no
+ * reason; the messages below are the shapes its runtime produces.
+ */
+export function isParserRuntimeFault(err: unknown): boolean {
+	// `instanceof WebAssembly.RuntimeError`, spelled by class name because this
+	// project's lib set has no DOM value for the `WebAssembly` global.
+	if (err instanceof Error && err.constructor.name === "RuntimeError") return true;
+	if (!(err instanceof Error)) return false;
+	return /Aborted\(\)|out of bounds|\bunreachable\b|null function or function signature mismatch|stack overflow/i.test(err.message);
 }

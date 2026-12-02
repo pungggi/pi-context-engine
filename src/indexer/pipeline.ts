@@ -9,7 +9,7 @@ import path from "node:path";
 import { promisify } from "node:util";
 import type { Config } from "../config.js";
 import { projectStorageDir, sha256Hex, yieldToEventLoop } from "../utils.js";
-import { Chunker, isAstLanguage, warmupLanguages } from "./chunker.js";
+import { Chunker, isAstLanguage, isParserRuntimeFault, warmupLanguages } from "./chunker.js";
 import { chunkProse, extractDocLinkTargets, isProseLanguage, proseHasStructure } from "./prose-chunker.js";
 import { chunkSemanticProse } from "./semantic-chunker.js";
 import { applyContextHeaderToChunk, stripContextHeader } from "./context-header.js";
@@ -744,6 +744,12 @@ async function runIndexingLocked(
 	const symbolOwners = new Map<string, { id: string; filePath: string }[]>();
 	// PR #7 review: files whose chunks were (re)built this run, across ALL batches.
 	const changedRelPaths = new Set<string>();
+	/** The tree-sitter runtime abort that ended AST chunking for this run, if any. */
+	// A holder object, not a bare let: the batch loop below is a closure, so control-flow
+	// analysis would otherwise narrow a plain variable back to null where it is read.
+	const runtimeFault: { current: { relPath: string; message: string; skipped: string[]; errorIndex: number } | null } = {
+		current: null,
+	};
 
 	// ── Lazy embedder + cache ─────────────────────────────────────────────
 	const holders: { embedder: Embedder | null; cache: EmbeddingCache | null } = {
@@ -900,6 +906,14 @@ async function runIndexingLocked(
 
 			for (const item of toChunk) {
 				await yieldToEventLoop();
+				// A tree-sitter runtime abort leaves the parser dead for the rest of the
+				// run (every later parse fails the same way). Stop spending the run on
+				// it: the remaining AST files are skipped quietly and stay out of the
+				// manifest, so the next run — on a fresh runtime — retries them.
+				if (runtimeFault.current && isAstLanguage(item.language)) {
+					runtimeFault.current.skipped.push(item.relPath);
+					continue;
+				}
 				changedRelPaths.add(item.relPath);
 				let chunks: Chunk[] = [];
 				let importedModules: string[] = [];
@@ -960,7 +974,15 @@ async function runIndexingLocked(
 						];
 					}
 				} catch (err) {
-					result.errors.push(`Chunking failed for ${item.relPath}: ${(err as Error).message}`);
+					const message = err instanceof Error ? err.message : String(err);
+					if (isParserRuntimeFault(err)) {
+						// One error for the whole cascade, finalized with the skip count
+						// after the batch loop instead of one line per file.
+						runtimeFault.current = { relPath: item.relPath, message, skipped: [], errorIndex: result.errors.length };
+						result.errors.push("");
+					} else {
+						result.errors.push(`Chunking failed for ${item.relPath}: ${message}`);
+					}
 					continue;
 				}
 
@@ -1118,6 +1140,15 @@ async function runIndexingLocked(
 			}
 		}
 		if (carry) finishBatch(carry.prepared, await carry.embedPromise);
+	if (runtimeFault.current) {
+		const { relPath, message, skipped, errorIndex } = runtimeFault.current;
+		result.errors[errorIndex] =
+			`Tree-sitter aborted while chunking ${relPath} (${message}). ` +
+			(skipped.length > 0
+				? `${skipped.length} later file(s) were skipped instead of failing one by one; they are retried on the next run.`
+				: "No later file was affected.");
+		log?.(`  [chunk] tree-sitter runtime aborted at ${relPath}; ${skipped.length} file(s) left for the next run`);
+	}
 	const batchesDoneMs = Date.now();
 	log?.(`  [batches] ${result.indexedFiles.length.toLocaleString()} file(s), ${result.totalChunks.toLocaleString()} chunk(s) in ${batchesDoneMs - runStartedMs} ms`);
 

@@ -1,0 +1,65 @@
+name: Build AL grammar wasm
+
+# Builds and verifies the tree-sitter AL grammar the chunker vendors (#56).
+#
+# Why a workflow: the vendored tree-sitter-al.wasm must be traceable to an
+# exact upstream commit and proven to load under this repo's web-tree-sitter,
+# and building it needs docker + the tree-sitter CLI, which a dev machine may
+# not have. scripts/al-grammar/build-al-wasm.sh is the single source of truth
+# for the pins, the build and the checks; this file only runs it and uploads
+# the result.
+#
+# Triggers (all path-filtered to the script and this file):
+#   - push, on any branch: that is how the first artifact comes out of a
+#     feature branch
+#   - pull_request: a change to the pins or the script is verified before merge
+#   - workflow_dispatch: re-verify or re-package without a change. Dispatch
+#     needs the workflow on the default branch.
+#
+# The artifact is vendored by hand into src/indexer/grammars/ (see the README
+# there): committing a 16 MB binary is a deliberate act with a review, never an
+# automatic push.
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "scripts/al-grammar/**"
+      - ".github/workflows/build-al-wasm.yml"
+  push:
+    paths:
+      - "scripts/al-grammar/**"
+      - ".github/workflows/build-al-wasm.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build + verify + package the pinned grammar
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22.x
+
+      # Clone at the pinned commit (tag checked against it), run the grammar's
+      # own freshness gate, build the wasm from its sources with the pinned
+      # tree-sitter CLI (docker), require the regenerated parser.c to be
+      # byte-identical to the committed one and the parse tree to match the
+      # grammar's own binary, load it under the web-tree-sitter this repo
+      # declares, and write BUILD.md.
+      - name: Build + package
+        run: bash scripts/al-grammar/build-al-wasm.sh build/al-wasm
+
+      - name: Provenance
+        run: cat build/al-wasm/BUILD.md
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: tree-sitter-al-wasm
+          path: build/al-wasm/
+          if-no-files-found: error
+          retention-days: 30

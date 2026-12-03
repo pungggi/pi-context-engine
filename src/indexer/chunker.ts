@@ -1,9 +1,14 @@
 /**
  * AST-aware code chunking via web-tree-sitter — port of upstream
- * `indexer/chunker.py` (MIT). Grammars are prebuilt WASM (tree-sitter-wasms),
- * so no C toolchain is needed on user machines.
+ * `indexer/chunker.py` (MIT). Grammars are prebuilt WASM, so no C toolchain is
+ * needed on user machines: tree-sitter-wasms for the bundled languages and a
+ * vendored build for AL (`src/indexer/grammars/`, ABI 15 — the reason the
+ * runtime is web-tree-sitter >= 0.25).
  */
 import { createRequire } from "node:module";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { sha256Hex } from "../utils.js";
 import { makeChunk, type Chunk, type ChunkType } from "../types.js";
 
@@ -11,27 +16,37 @@ import { makeChunk, type Chunk, type ChunkType } from "../types.js";
 // under jiti (pi) and vitest.
 const require = createRequire(import.meta.url);
 
-// The upstream build exports conditionally: `"object"==typeof exports &&
-// (module.exports=TreeSitter)`. Two distinct poisons can hand us a bad
-// export, both observed in the field:
-//   1. `{}` — a loader evaluating it in a non-CJS context (jiti's ESM-path
-//      variant) never fires the UMD guard, so require() returns an empty
-//      object with no SyntaxError.
+// web-tree-sitter >= 0.25 exports a plain object with named exports
+// ({ Parser, Language, Tree, Node, … }). Two poisons can hand us a bad shape
+// instead, both observed in the field with the 0.22 build:
+//   1. `{}` — a loader evaluating the module in a non-CJS context never runs
+//      its export statement, so require() returns an empty object with no
+//      SyntaxError.
 //   2. the Emscripten Module (`HEAP8|HEAP16|…`) — web-tree-sitter 0.22.6
-//      reassigns `module.exports = Module` INSIDE `init()`, mutating node's
-//      require cache; a later re-evaluated chunker module re-requires and
-//      receives the Module instead of the Parser class.
+//      reassigned `module.exports = Module` INSIDE `init()`, mutating node's
+//      require cache; a later re-evaluated chunker module re-required and
+//      received the Module instead of the classes. 0.25 no longer does this,
+//      but a stash filled before an engine swap can still carry one.
 // Resolve lazily, recover via a global stash (survives a poisoned re-require),
 // drop a poisoned require-cache entry once before failing with a fingerprint
 // that identifies which shape we got.
 //
 // The stash lives on globalThis under a well-known symbol so a chunker module
 // that is re-evaluated (engine swap on session_start, jiti re-instantiation)
-// recovers the good class even when its own require() hits a poisoned cache.
+// recovers the good binding even when its own require() hits a poisoned cache.
 const PARSER_STASH = Symbol.for("pce.web-tree-sitter.Parser");
 
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-let cachedParser: any;
+/** The two web-tree-sitter classes the chunker uses, whichever way they were exported. */
+interface TreeSitterRuntime {
+	/** `Parser.init()` and `new Parser()`. */
+	// eslint-disable-next-line @typescript-eslint/no-explicit-any
+	Parser: any;
+	/** `Language.load()`. */
+	// eslint-disable-next-line @typescript-eslint/no-explicit-any
+	Language: any;
+}
+
+let cachedRuntime: TreeSitterRuntime | undefined;
 // Cache a permanent resolution failure so a broken evaluation context does not
 // re-require + throw on every watcher tick (that is the toast-spam from the
 // incident). Cleared only by a successful resolve below, or when the bounded
@@ -82,119 +97,119 @@ function noteResolveSuccess(): void {
 	parserResolveWindowStart = Date.now();
 }
 
-function stashParser(parser: any): any {
-	const g = globalThis as Record<PropertyKey, unknown>;
-	g[PARSER_STASH] ??= parser;
-	return g[PARSER_STASH];
+function stashRuntime(runtime: TreeSitterRuntime): TreeSitterRuntime {
+        const g = globalThis as Record<PropertyKey, unknown>;
+        g[PARSER_STASH] ??= runtime;
+        return g[PARSER_STASH] as TreeSitterRuntime;
 }
 
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-function unwrapParser(mod: any): any {
-	// The clean export is the TreeSitter CLASS (a function with a static init).
-	// The Emscripten Module poison (init()'s `module.exports=Module`) is a plain
-	// OBJECT with HEAP8/HEAP16… and no `init`, so a function-with-init check
-	// accepts the class and rejects the Module. Verified empirically: post-init
-	// require() yields `typeof object, .init undefined, .HEAP8 object` (the
-	// Module), while the class is `typeof function, .init function, .HEAP8
-	// undefined`. Do NOT require `Language.load` here: it is only assigned in
-	// onRuntimeInitialized, so it is undefined before init() runs and would
-	// reject the legitimate pre-init class.
-	const isParser = (m: any): boolean => typeof m === "function" && typeof m.init === "function";
-	if (isParser(mod)) return mod;
-	// ESM-interop / namespace shapes: { default: TreeSitter } or { Parser: TreeSitter }
-	if (mod && isParser(mod.default)) return mod.default;
-	if (mod && isParser(mod.Parser)) return mod.Parser;
-	return undefined;
+function unwrapRuntime(mod: unknown): TreeSitterRuntime | undefined {
+        // The clean export carries two CLASSES: Parser (a function with a static
+        // init) and Language (a function with a static load). The Emscripten
+        // Module poison is a plain OBJECT with HEAP8/HEAP16… and no Parser, so
+        // the class check accepts the real module and rejects the Module. Both
+        // statics are class members and exist before init() runs — unlike
+        // 0.22, where `Language` was only assigned in onRuntimeInitialized —
+        // so they can be required here without a pre-init false negative.
+        // ESM-interop shapes ({ default: { Parser, Language } }) unwrap too.
+        const pick = (m: unknown): TreeSitterRuntime | undefined => {
+                const candidate = m as { Parser?: unknown; Language?: unknown } | undefined;
+                const { Parser, Language } = candidate ?? {};
+                if (typeof Parser !== "function" || typeof (Parser as { init?: unknown }).init !== "function") return undefined;
+                if (typeof Language !== "function" || typeof (Language as { load?: unknown }).load !== "function") return undefined;
+                return { Parser, Language } as TreeSitterRuntime;
+        };
+        const m = mod as { default?: unknown } | undefined;
+        return pick(mod) ?? pick(m?.default);
 }
 
-function getParser(): any {
-	if (cachedParser) return cachedParser;
-	// Recover from a prior clean load first — the only source guaranteed to be a
-	// good class binding — before touching a possibly-poisoned require cache.
-	// Checked BEFORE the cached error too: a later successful load (another
-	// module instance, engine swap) may have populated the stash since the
-	// failure, and we must self-heal instead of throwing forever.
-	const g = globalThis as Record<PropertyKey, unknown>;
-	// Validate the stash through unwrapParser before trusting it: the symbol is
-	// global and could hold a bad shape (the Emscripten Module itself has an
-	// `init`, or a half-formed object from another module instance). A blind
-	// truthy check would cement that poison forever and the cache-drop retry
-	// would never run. An invalid stash is ignored and we fall through to the
-	// require path below.
-	const stashed = unwrapParser(g[PARSER_STASH]);
-	if (stashed) {
-		cachedParser = stashParser(stashed);
-		cachedParserError = undefined;
-		// Deliberately NOT noteResolveSuccess() here: a stash-heal is cheap (no
-		// require cycle) and must not refill the budget, or a process that
-		// ping-pongs between stash-heals and require-failures would reset the
-		// counter every tick and re-run full resolve cycles indefinitely.
-		return cachedParser;
-	}
-	if (cachedParserError) {
-		// Only keep throwing the cached error while the windowed budget is
-		// exhausted; once the window rolls over, retryBudgetAllows() resets it so
-		// an out-of-band-repaired cache recovers instead of staying dead. The
-		// budget is spent by noteResolveFailure() at the failure site (below), so
-		// the FIRST failed cycle counts too — this branch only gates retries.
-		if (!retryBudgetAllows()) throw cachedParserError;
-		cachedParserError = undefined;
-	}
-	const resolved = require.resolve("web-tree-sitter");
-	const firstMod = require(resolved);
-	let parser = unwrapParser(firstMod);
-	let secondMod: unknown = firstMod;
-	if (!parser) {
-		// Poisoned require-cache entry (empty `{}` from a non-CJS eval, or the
-		// Emscripten Module left behind by init()). Drop it and re-require once
-		// through a clean native load.
-		try {
-			delete require.cache[resolved];
-		} catch {
-			// best effort — fall through to the diagnostic below
-		}
-		secondMod = require(resolved);
-		parser = unwrapParser(secondMod);
-	}
-	if (!parser) {
-		// Permanent for this context (the re-require was poisoned too): cache the
-		// failure so watcher ticks do not repeat the full cycle, then throw a
-		// fingerprint that splits the hypotheses on the next occurrence. Every
-		// diagnostic require() stays inside try/catch — a throwing third require
-		// must not discard the fingerprint we are building. The resolve path is
-		// shortened to its last two segments: a deep Windows node_modules path
-		// would push the keys=[…] diagnosis past the 240-char toast limit.
-		let keys = "<unavailable>";
-		let shape = "<unavailable>";
-		// Diagnose from the ALREADY-LOADED module (secondMod, the post-drop
-		// result) instead of a third require(): re-executing the poisoned module
-		// a third time can run side effects (e.g. init() mutating the cache) for
-		// no diagnostic benefit — the shape we care about is what the drop
-		// produced. Only fall back to a fresh require if even that threw.
-		try {
-			const diag = secondMod ?? require(resolved);
-			keys = Object.keys(diag ?? {}).join(",");
-			shape = typeof diag;
-		} catch (diagErr) {
-			keys = `<require threw: ${diagErr instanceof Error ? diagErr.message : String(diagErr)}>`;
-			shape = "<require threw>";
-		}
-		const shortPath = resolved.split(/[\\/]/).slice(-2).join("/");
-		cachedParserError = new Error(
-			`web-tree-sitter malformed: keys=[${keys}] typeof=${shape} ` +
-			`node=${process.version} resolve=${shortPath}`,
-		);
-		// Count this failed cycle against the windowed budget HERE — including the
-		// first failure, which never passes through the cachedParserError gate — so
-		// PARSER_RESOLVE_RETRY_LIMIT caps the per-window work exactly (the gate only
-		// limits RETRIES; every failure, first or repeat, spends budget).
-		noteResolveFailure();
-		throw cachedParserError;
-	}
-	cachedParser = stashParser(parser);
-	cachedParserError = undefined;
-	noteResolveSuccess();
-	return cachedParser;
+function getRuntime(): TreeSitterRuntime {
+        if (cachedRuntime) return cachedRuntime;
+        // Recover from a prior clean load first — the only source guaranteed to be a
+        // good binding — before touching a possibly-poisoned require cache.
+        // Checked BEFORE the cached error too: a later successful load (another
+        // module instance, engine swap) may have populated the stash since the
+        // failure, and we must self-heal instead of throwing forever.
+        const g = globalThis as Record<PropertyKey, unknown>;
+        // Validate the stash through unwrapRuntime before trusting it: the symbol is
+        // global and could hold a bad shape (the Emscripten Module itself, or a
+        // half-formed object from another module instance). A blind truthy check
+        // would cement that poison forever and the cache-drop retry would never
+        // run. An invalid stash is ignored and we fall through to the require path.
+        const stashed = unwrapRuntime(g[PARSER_STASH]);
+        if (stashed) {
+                cachedRuntime = stashRuntime(stashed);
+                cachedParserError = undefined;
+                // Deliberately NOT noteResolveSuccess() here: a stash-heal is cheap (no
+                // require cycle) and must not refill the budget, or a process that
+                // ping-pongs between stash-heals and require-failures would reset the
+                // counter every tick and re-run full resolve cycles indefinitely.
+                return cachedRuntime;
+        }
+        if (cachedParserError) {
+                // Only keep throwing the cached error while the windowed budget is
+                // exhausted; once the window rolls over, retryBudgetAllows() resets it so
+                // an out-of-band-repaired cache recovers instead of staying dead. The
+                // budget is spent by noteResolveFailure() at the failure site (below), so
+                // the FIRST failed cycle counts too — this branch only gates retries.
+                if (!retryBudgetAllows()) throw cachedParserError;
+                cachedParserError = undefined;
+        }
+        const resolved = require.resolve("web-tree-sitter");
+        const firstMod: unknown = require(resolved);
+        let runtime = unwrapRuntime(firstMod);
+        let secondMod: unknown = firstMod;
+        if (!runtime) {
+                // Poisoned require-cache entry (empty `{}` from a non-CJS eval, or the
+                // Emscripten Module left behind by 0.22's init()). Drop it and
+                // re-require once through a clean native load.
+                try {
+                        delete require.cache[resolved];
+                } catch {
+                        // best effort — fall through to the diagnostic below
+                }
+                secondMod = require(resolved);
+                runtime = unwrapRuntime(secondMod);
+        }
+        if (!runtime) {
+                // Permanent for this context (the re-require was poisoned too): cache the
+                // failure so watcher ticks do not repeat the full cycle, then throw a
+                // fingerprint that splits the hypotheses on the next occurrence. Every
+                // diagnostic require() stays inside try/catch — a throwing third require
+                // must not discard the fingerprint we are building. The resolve path is
+                // shortened to its last two segments: a deep Windows node_modules path
+                // would push the keys=[…] diagnosis past the 240-char toast limit.
+                let keys = "<unavailable>";
+                let shape = "<unavailable>";
+                // Diagnose from the ALREADY-LOADED module (secondMod, the post-drop
+                // result) instead of a third require(): re-executing the poisoned module
+                // a third time can run side effects (e.g. init() mutating the cache) for
+                // no diagnostic benefit — the shape we care about is what the drop
+                // produced. Only fall back to a fresh require if even that threw.
+                try {
+                        const diag = secondMod ?? require(resolved);
+                        keys = Object.keys(diag ?? {}).join(",");
+                        shape = typeof diag;
+                } catch (diagErr) {
+                        keys = `<require threw: ${diagErr instanceof Error ? diagErr.message : String(diagErr)}>`;
+                        shape = "<require threw>";
+                }
+                const shortPath = resolved.split(/[\\/]/).slice(-2).join("/");
+                cachedParserError = new Error(
+                        `web-tree-sitter malformed: keys=[${keys}] typeof=${shape} ` +
+                        `node=${process.version} resolve=${shortPath}`,
+                );
+                // Count this failed cycle against the windowed budget HERE — including the
+                // first failure, which never passes through the cachedParserError gate — so
+                // PARSER_RESOLVE_RETRY_LIMIT caps the per-window work exactly (the gate only
+                // limits RETRIES; every failure, first or repeat, spends budget).
+                noteResolveFailure();
+                throw cachedParserError;
+        }
+        cachedRuntime = stashRuntime(runtime);
+        cachedParserError = undefined;
+        noteResolveSuccess();
+        return cachedRuntime;
 }
 
 const FUNCTION_TYPES = new Set([
@@ -205,6 +220,16 @@ const FUNCTION_TYPES = new Set([
 	// Constructors: a Java/C# class's constructor is a definition users search
 	// for by name; missing it left holes exactly like the generator gap.
 	"constructor_declaration", "compact_constructor_declaration",
+	// AL (tree-sitter-al; node types from its src/node-types.json): procedures
+	// and triggers are the routines users search for by name (`CalcBonus`,
+	// `OnRun`). `procedure` is the named rule — the bare keyword is an
+	// ANONYMOUS leaf with the same type name, which is why walk() and
+	// walkImports() only classify named nodes.
+	"procedure", "trigger_declaration", "interface_procedure",
+	// A routine whose header (and var region) sits in `#if` arms, with the
+	// shared body after `#endif`: the grammar wraps the whole thing.
+	"preproc_split_procedure", "preproc_split_procedure_preamble",
+	"preproc_split_trigger_preamble",
 ]);
 const CLASS_TYPES = new Set([
 	"class_definition", "class_declaration",
@@ -212,21 +237,49 @@ const CLASS_TYPES = new Set([
 	"record_declaration", "enum_declaration",
 	"type_declaration",
 	"struct_item", "impl_item", "enum_item",
+	// AL objects (every member of the grammar's `_object` rule): each is one
+	// top-level declaration, chunked like a class so its procedures nest in it
+	// as `"Object Name".Procedure`. `type_declaration` above also matches AL's
+	// dotnet `type(...)` alias inside a controladdin, which is a type declaration
+	// too, so the shared name is fine. Not included: `field_declaration`,
+	// `enum_value_declaration`, page/view sections — members of an object, not
+	// definitions of their own, and they stay inside the object's chunk.
+	"table_declaration", "tableextension_declaration",
+	"page_declaration", "pageextension_declaration", "pagecustomization_declaration",
+	"codeunit_declaration",
+	"report_declaration", "reportextension_declaration",
+	"query_declaration", "xmlport_declaration",
+	"enum_declaration", "enumextension_declaration", "interface_declaration",
+	"controladdin_declaration", "dotnet_declaration",
+	"profile_declaration", "profileextension_declaration",
+	"permissionset_declaration", "permissionsetextension_declaration",
+	"entitlement_declaration",
+	// An object whose header sits in `#if` arms, body shared after `#endif`.
+	"preproc_split_declaration",
 ]);
 const IMPORT_TYPES = new Set([
 	"import_statement", "import_from_statement",
 	"import_declaration",
 	"use_declaration",
 	"using_directive",
+	// AL: `using Microsoft.Bonus.Setup;` (a namespace, not a path: it feeds the
+	// context header, never an R7 file edge) and `implements IFoo, IBar` (the
+	// interfaces an object depends on).
+	"using_statement", "implements_clause",
 ]);
 
 /** Child node types that carry a symbol name (any language we parse). */
 const NAME_TYPES = new Set([
 	"identifier", "property_identifier", "type_identifier",
 	"field_identifier", "name",
+	"quoted_identifier",
 ]);
 
-/** tree-sitter-wasms file stems, keyed by our language id. */
+/**
+ * Grammar file stems, keyed by our language id. Resolved by resolveGrammarPath():
+ * a vendored grammar first (`src/indexer/grammars/<stem>.wasm`), then
+ * tree-sitter-wasms/out/<stem>.wasm.
+ */
 const WASM_BY_LANGUAGE: Record<string, string> = {
 	python: "tree-sitter-python",
 	javascript: "tree-sitter-javascript",
@@ -237,22 +290,53 @@ const WASM_BY_LANGUAGE: Record<string, string> = {
 	rust: "tree-sitter-rust",
 	java: "tree-sitter-java",
 	csharp: "tree-sitter-c_sharp",
+	// Vendored, not in tree-sitter-wasms: ABI 15, which needs web-tree-sitter
+	// >= 0.25. Provenance + rebuild: src/indexer/grammars/README.md.
+	al: "tree-sitter-al",
 };
+
+/** Vendored grammar builds, relative to the package root (in the tarball: `files` ships `src`). */
+const VENDORED_GRAMMARS_DIR = "src/indexer/grammars";
+
+/**
+ * The wasm file to load for a grammar stem: the vendored build when we ship
+ * one, else tree-sitter-wasms'. Throws (MODULE_NOT_FOUND) when neither has it.
+ *
+ * Vendored grammars are looked up from the package root, not next to this
+ * module: the chunker runs from `src/` (pi loads the extension's TypeScript
+ * through jiti) and from `dist/` (CLI, index worker), and `src/` ships either
+ * way, so one copy of a 16 MB binary serves both without a build copy step.
+ */
+export function resolveGrammarPath(stem: string): string {
+	const moduleDir = path.dirname(fileURLToPath(import.meta.url)); // <root>/src/indexer | <root>/dist/indexer
+	const vendored = path.resolve(moduleDir, "..", "..", VENDORED_GRAMMARS_DIR, `${stem}.wasm`);
+	if (fs.existsSync(vendored)) return vendored;
+	return require.resolve(`tree-sitter-wasms/out/${stem}.wasm`);
+}
 
 interface TsNode {
 	type: string;
+	/** False for anonymous nodes: punctuation and keyword leaves. Only named nodes are declarations. */
+	isNamed: boolean;
 	startIndex: number;
 	endIndex: number;
 	startPosition: { row: number; column: number };
 	endPosition: { row: number; column: number };
-	children: TsNode[];
+	/** web-tree-sitter 0.25 types this as `(Node | null)[]`; use kids() to read it. */
+	children: (TsNode | null)[];
 	// eslint-disable-next-line @typescript-eslint/no-explicit-any
 	child(i: number): any;
 	namedChildCount: number;
 	text: string;
 }
 
-/** What `Parser.parse()` returns in web-tree-sitter 0.22. `delete` is optional only
+/** Children without the null placeholders `Node.children` can contain. */
+function kids(node: TsNode): TsNode[] {
+	return node.children.filter((c): c is TsNode => c !== null);
+}
+
+/** What `Parser.parse()` returns in web-tree-sitter 0.25 (null when the parser
+ * has no language or a progress callback cancelled). `delete` is optional only
  * for forward compatibility: every released version needs it called. */
 interface ParsedTree {
 	rootNode: TsNode;
@@ -294,8 +378,8 @@ function ensureParserInit(): Promise<void> {
 		// contract by converting that into a rejection.
 		let self: Promise<void>;
 		try {
-			self = getParser()
-				.init()
+			self = getRuntime()
+				.Parser.init()
 				.then(() => undefined, (err: unknown) => {
 					// Never cache a rejection: a transient failure (model/wasm load,
 					// poisoned module) must not brick the watcher for the whole
@@ -320,8 +404,9 @@ function loadLanguage(language: string): Promise<unknown> | null {
 	if (!p) {
 		p = (async () => {
 			await ensureParserInit();
-			const wasmPath = require.resolve(`tree-sitter-wasms/out/${stem}.wasm`);
-			return getParser().Language.load(wasmPath);
+			// Vendored first: that is the grammar we pin and ship. tree-sitter-wasms
+			// is the fallback for every language it still covers.
+			return getRuntime().Language.load(resolveGrammarPath(stem));
 		})().catch((err: unknown) => {
 			// Same rule as ensureParserInit: don't pin a rejected load forever.
 			languageCache.delete(language);
@@ -346,7 +431,7 @@ export class Chunker {
 		// small pool. tree-sitter wasm parsers are not safe to share across
 		// concurrent parses, and ours are strictly synchronous, so one is
 		// enough — the pool exists for future parallel workers.
-		return this.parserPool.pop() ?? new (getParser() as new () => unknown)();
+		return this.parserPool.pop() ?? new (getRuntime().Parser as new () => unknown)();
 	}
 
 	private releaseParser(p: unknown): void {
@@ -356,16 +441,26 @@ export class Chunker {
 	/**
 	 * Run `use` on the root of one parse and release the tree before returning.
 	 *
-	 * web-tree-sitter 0.22 keeps the C tree on its own WASM heap and never frees
-	 * it from JS: an undeleted tree leaks roughly fifty times the source size
-	 * (a 1.5 MB bundle cost ~75 MB per parse, measured against the module's 2 GB
+	 * web-tree-sitter keeps the C tree on its own WASM heap and never frees it
+	 * from JS (0.25 has no FinalizationRegistry either: `delete` is the only
+	 * free): an undeleted tree leaks roughly fifty times the source size (a
+	 * 1.5 MB bundle cost ~75 MB per parse, measured against the module's 2 GB
 	 * ceiling). Each AST file is parsed twice (chunks, then imports), so a run
 	 * over a few hundred bundles exhausted the heap mid-run. tree-sitter then
 	 * aborts, and every later parse fails too, which silently dropped the rest
 	 * of the run from the index (on a VS Code extension project: all of `src/`).
 	 */
 	private withParsedTree<T>(parser: unknown, source: string, use: (root: TsNode) => T): T {
-		const tree = (parser as { parse(s: string): ParsedTree }).parse(source);
+		const tree = (parser as { parse(s: string): ParsedTree | null }).parse(source);
+		// 0.25 returns null instead of throwing when the parser has no language or a
+		// progress callback cancelled. We set the language before every parse and
+		// pass no callback, so this is a runtime state no per-file retry fixes.
+		if (!tree) {
+			const hasLanguage = Boolean((parser as { language?: unknown }).language);
+			throw new Error(
+				`tree-sitter returned no tree (${hasLanguage ? "parse cancelled" : "parser has no language"})`,
+			);
+		}
 		try {
 			return use(tree.rootNode);
 		} finally {
@@ -388,9 +483,9 @@ export class Chunker {
 		const parser = this.acquireParser();
 		try {
 			(parser as { setLanguage(l: unknown): void }).setLanguage(lang);
-			// Parse the JS string (not bytes): web-tree-sitter 0.22 rejects a
-			// Uint8Array here, and `node.text` slices UTF-8 correctly, so chunk
-			// content stays intact across multi-byte characters.
+			// Parse the JS string (not bytes): web-tree-sitter rejects a Uint8Array
+			// here, and `node.text` slices UTF-8 correctly, so chunk content stays
+			// intact across multi-byte characters.
 			return this.withParsedTree(parser, source, (root) => {
 				const found: Chunk[] = [];
 				this.walk(root, source, filePath, language, found);
@@ -481,17 +576,20 @@ export class Chunker {
 
 	private walk(node: TsNode, source: string, filePath: string, language: string, chunks: Chunk[], ancestors: string[] = []): void {
 		let unit: string | null = null;
-		if (FUNCTION_TYPES.has(node.type)) {
+		// Named nodes only: anonymous leaves carry keyword/punctuation text under
+		// their own type name (AL has an anonymous `procedure` leaf under each
+		// `procedure_keyword`), and a keyword is never a definition.
+		if (node.isNamed && FUNCTION_TYPES.has(node.type)) {
 			unit = nodeUnit(node, ancestors);
 			chunks.push(this.nodeToChunk(node, source, filePath, language, "function", unit));
-		} else if (CLASS_TYPES.has(node.type)) {
+		} else if (node.isNamed && CLASS_TYPES.has(node.type)) {
 			unit = nodeUnit(node, ancestors);
 			chunks.push(this.nodeToChunk(node, source, filePath, language, "class", unit));
 		}
 		// Descendants inherit the enclosing chain: `PaymentGateway.refund`.
 		const name = unit?.split(".").pop();
 		const chain = name ? [...ancestors, name] : ancestors;
-		for (const child of node.children) {
+		for (const child of kids(node)) {
 			this.walk(child, source, filePath, language, chunks, chain);
 		}
 	}
@@ -555,20 +653,19 @@ export class Chunker {
 	}
 
 	private walkImports(node: TsNode, language: string, imports: string[], rawSpecs: string[]): void {
-		if (IMPORT_TYPES.has(node.type)) {
-			const module = parseImportModule(node, language);
-			if (module) imports.push(module);
+		if (node.isNamed && IMPORT_TYPES.has(node.type)) {
+			imports.push(...parseImportModules(node, language));
 			const raw = parseImportModuleRaw(node);
 			if (raw) rawSpecs.push(raw);
 		}
-		for (const child of node.children) {
+		for (const child of kids(node)) {
 			this.walkImports(child, language, imports, rawSpecs);
 		}
 	}
 }
 
 function firstChildOfType(node: TsNode, types: string[]): TsNode | null {
-	for (const child of node.children) {
+	for (const child of kids(node)) {
 		if (types.includes(child.type)) return child;
 	}
 	return null;
@@ -591,15 +688,20 @@ const NAME_TYPE_PRIORITY: Record<string, number> = {
 	property_identifier: 0,
 	identifier: 1,
 	name: 1,
+	// AL names its objects and fields with quoted tokens (`"Bonus Header"`).
+	quoted_identifier: 1,
 	type_identifier: 2,
 };
 
 function nodeUnit(node: TsNode, ancestors: string[]): string | null {
 	let best: { name: string; priority: number } | null = null;
-	for (const child of node.children) {
+	for (const child of kids(node)) {
 		const priority = NAME_TYPE_PRIORITY[child.type];
 		if (priority === undefined) continue;
-		const text = child.text?.trim();
+		// Quotes are syntax, not part of the symbol: AL's `"Bonus Header"` is the
+		// unit `Bonus Header`, so exact-name lookup and the `Object.Procedure`
+		// chain work on the name users type.
+		const text = child.type === "quoted_identifier" ? child.text.trim().replace(/^"|"$/g, "") : child.text?.trim();
 		if (!text) continue;
 		if (!best || priority < best.priority) best = { name: text, priority };
 	}
@@ -611,7 +713,7 @@ function nodeUnit(node: TsNode, ancestors: string[]): string | null {
 }
 
 function firstChild(node: TsNode): TsNode | null {
-	return node.children[0] ?? null;
+	return kids(node)[0] ?? null;
 }
 
 /** Drop chunks covering the exact same span twice (same id ⇒ same span). */
@@ -641,8 +743,9 @@ function offsetToLine(source: string, offset: number): number {
 }
 
 function classifyNode(node: TsNode): ChunkType {
-	if (FUNCTION_TYPES.has(node.type)) return "function";
-	if (CLASS_TYPES.has(node.type)) return "class";
+	// Named nodes only, like walk(): an anonymous keyword leaf is trivia.
+	if (node.isNamed && FUNCTION_TYPES.has(node.type)) return "function";
+	if (node.isNamed && CLASS_TYPES.has(node.type)) return "class";
 	return "doc";
 }
 
@@ -656,14 +759,14 @@ function classifyNode(node: TsNode): ChunkType {
  */
 function splitNode(node: TsNode, source: string, budget: number, rangeStart: number, rangeEnd: number, parentUnit: string | null): DensityUnit[] {
 	const units: DensityUnit[] = [];
-	const kids = node.children;
-	if (kids.length === 0 || rangeEnd <= rangeStart) {
+	const children = kids(node);
+	if (children.length === 0 || rangeEnd <= rangeStart) {
 		return splitByLines(source, rangeStart, rangeEnd, budget, parentUnit);
 	}
-	for (let i = 0; i < kids.length; i++) {
-		const kid = kids[i]!;
-		const segStart = i === 0 ? rangeStart : kids[i - 1]!.endIndex;
-		const segEnd = i === kids.length - 1 ? rangeEnd : kid.endIndex;
+	for (let i = 0; i < children.length; i++) {
+		const kid = children[i]!;
+		const segStart = i === 0 ? rangeStart : children[i - 1]!.endIndex;
+		const segEnd = i === children.length - 1 ? rangeEnd : kid.endIndex;
 		if (segEnd <= segStart) continue;
 		const text = source.slice(segStart, segEnd);
 		if (nonWsLength(text) <= budget) {
@@ -748,42 +851,60 @@ function normalizeModuleSpecifier(raw: string): string {
 	return segments[0]!;
 }
 
-/** Port of upstream `_parse_import_module`. */
-/** Port of upstream `_parse_import_module`. */
-function parseImportModule(node: TsNode, _language: string): string | null {
+/**
+ * Port of upstream `_parse_import_module`, returning every module an import
+ * node names: one for most syntaxes, several for AL's `implements IFoo, IBar`.
+ * Each is reduced to its root segment (first path part for JS/TS, first dotted
+ * segment for Python/C#/AL namespaces, the crate for Rust).
+ */
+function parseImportModules(node: TsNode, _language: string): string[] {
 	const textOf = (n: TsNode) => n.text;
 	if (node.type === "import_statement") {
 		// Python "import os" / aliased; also JS "import X from 'mod'" (string child).
 		const stringChild = firstChildOfType(node, ["string"]);
-		if (stringChild) return normalizeModuleSpecifier(textOf(stringChild).replace(/^['"]|['"]$/g, ""));
+		if (stringChild) return [normalizeModuleSpecifier(textOf(stringChild).replace(/^['"]|['"]$/g, ""))];
 		const dotted = firstChildOfType(node, ["dotted_name", "aliased_import"]);
 		if (dotted) {
 			const name = textOf(dotted).split(" as ")[0]!.trim();
-			return name.split(".")[0]!;
+			return [name.split(".")[0]!];
 		}
 	} else if (node.type === "import_from_statement") {
-		for (const child of node.children) {
+		for (const child of kids(node)) {
 			if (child.type === "dotted_name" || child.type === "relative_import") {
 				const name = textOf(child).trim().replace(/^\.+/, "");
-				if (name) return name.split(".")[0]!;
+				if (name) return [name.split(".")[0]!];
 			}
 		}
 	} else if (node.type === "using_directive") {
 		const child = firstChildOfType(node, ["qualified_name", "identifier"]);
-		if (child) return textOf(child).trim().split(".")[0]!;
+		if (child) return [textOf(child).trim().split(".")[0]!];
 	} else if (node.type === "import_declaration") {
 		const stringChild = firstChildOfType(node, ["string"]);
-		if (stringChild) return normalizeModuleSpecifier(textOf(stringChild).replace(/^['"]|['"]$/g, ""));
+		if (stringChild) return [normalizeModuleSpecifier(textOf(stringChild).replace(/^['"]|['"]$/g, ""))];
 	} else if (node.type === "use_declaration") {
 		// Rust: use std::collections::HashMap; take the crate root.
 		const child = firstChild(node);
 		if (child) {
 			const text = textOf(child).trim();
 			const crateRoot = text.split("::")[0]!;
-			return crateRoot.replace(/^crate::|^self::|^super::/, "") || null;
+			const root = crateRoot.replace(/^crate::|^self::|^super::/, "");
+			if (root) return [root];
 		}
+	} else if (node.type === "using_statement") {
+		// AL: `using Microsoft.Bonus.Setup;` names a namespace, handled like C#'s
+		// `using`: its root. Never a file path, so it gets no R7 edge, only the
+		// context header.
+		const child = firstChildOfType(node, ["namespace_name"]);
+		if (child) return [textOf(child).trim().split(".")[0]!];
+	} else if (node.type === "implements_clause") {
+		// AL: `codeunit 50100 "X" implements IFoo, IBar` — one dependency per
+		// interface; the first segment of a dotted name, like every other root.
+		return kids(node)
+			.filter((c) => c.type === "identifier" || c.type === "quoted_identifier")
+			.map((c) => c.text.trim().replace(/^"|"$/g, "").split(".")[0]!)
+			.filter((name) => name.length > 0);
 	}
-	return null;
+	return [];
 }
 
 /**
@@ -821,8 +942,8 @@ export function isAstLanguage(language: string): boolean {
  * runtime fails too, which is why the pipeline stops chunking AST files for
  * the rest of the run instead of reporting each one.
  *
- * web-tree-sitter 0.22 is built without -sASSERTIONS, so an abort carries no
- * reason; the messages below are the shapes its runtime produces.
+ * The web-tree-sitter release build carries no -sASSERTIONS, so an abort
+ * carries no reason; the messages below are the shapes its runtime produces.
  */
 export function isParserRuntimeFault(err: unknown): boolean {
 	// `instanceof WebAssembly.RuntimeError`, spelled by class name because this

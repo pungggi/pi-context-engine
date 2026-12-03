@@ -108,11 +108,12 @@ describe("PR #7: migration clearEntries no longer orphans deleted files", () => 
 		// Simulate an install still on the previous index format (v2, the last
 		// one this package wrote before context headers): the version gate must
 		// wipe the stores (so gone.ts's chunks cannot survive) and reindex from
-		// source.
+		// source. Pinned to v2, not "current − 1": v4 migrates in place (AL
+		// re-chunk only, issue #56) and must not wipe.
 		const storageRoot = (engine as unknown as { config: Config }).config.storagePath;
 		const manifestPath = path.join(projectStorageDir(storageRoot, projectDir), "manifest.json");
-		const parsed = JSON.parse(fs.readFileSync(manifestPath, "utf-8")) as { __schema_version?: number };
-		const bumped = { ...parsed, __schema_version: (parsed.__schema_version ?? 1) - 1 };
+		const parsed = JSON.parse(fs.readFileSync(manifestPath, "utf-8")) as Record<string, unknown>;
+		const bumped = { ...parsed, __schema_version: 2 };
 		fs.writeFileSync(manifestPath, JSON.stringify(bumped));
 
 		await engine.reindex({});

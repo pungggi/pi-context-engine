@@ -22,7 +22,7 @@ import {
 	type ProjectProfile,
 } from "./model-resolver.js";
 import { CHUNK_MODEL_META } from "../storage/vector-store.js";
-import { LANGUAGE_MAP } from "./languages.js";
+import { LANGUAGE_MAP, languageForExtension } from "./languages.js";
 import { EmbeddingCache } from "./embedding-cache.js";
 import { Manifest, CURRENT_SCHEMA_VERSION } from "./manifest.js";
 import { loadIgnorePatterns, matchesAny } from "./ignorefile.js";
@@ -642,6 +642,31 @@ async function runIndexingLocked(
 		}
 		full = true;
 		migrationRun = true;
+	}
+
+	// v4 → v5: `.al` files now chunk through the tree-sitter AL grammar (issue
+	// #56). The manifest skips unchanged files by content hash, so the fallback
+	// chunks they were indexed with would survive forever. Purge just those
+	// files: every other language's chunks are byte-identical under the new
+	// runtime, so wiping the stores would re-embed a whole project for nothing.
+	// A targeted run cannot reach the other purged files, so it becomes a whole-
+	// project walk (unchanged files are still skipped by hash). Like a store
+	// reset, no checkpoint until the run completes: an interrupted purge leaves
+	// the v4 marker on disk and is re-detected, never half-applied.
+	if (manifest.alRechunkNeeded) {
+		const alFiles = Object.keys(manifest.fileEntries).filter((rel) => languageForExtension(path.extname(rel)) === "al");
+		if (alFiles.length > 0) {
+			backend.deleteByFiles(alFiles);
+			for (const rel of alFiles) manifest.remove(rel);
+			log?.(
+				`  [rebuild] index format v${manifest.schemaVersion} → v${CURRENT_SCHEMA_VERSION} — re-chunking ${alFiles.length} AL file(s) through the tree-sitter grammar`,
+			);
+			if (targetPath !== null) {
+				log?.("  [rebuild] escalating targeted run to a full walk for the AL re-chunk");
+				targetPath = null;
+			}
+			migrationRun = true;
+		}
 	}
 
 	// ── Determine the file set ─────────────────────────────────────────────

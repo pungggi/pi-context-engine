@@ -140,6 +140,10 @@ export class ProjectWatcher {
 	 * unknown path is never dropped. Without a watch root the filter is off
 	 * and every event kicks (fail-open, on purpose): the root is only null
 	 * before `start()` succeeded, when no event can arrive at all.
+	 *
+	 * The platform is read on every call rather than captured once: it is
+	 * constant in production, and tests/watcher.test.ts pins it through
+	 * `Object.defineProperty` and restores it in a `finally`.
 	 */
 	private isDirectoryChange(eventType: string, rel: string): boolean {
 		if (process.platform !== "win32" || eventType !== "change" || this.watchRoot === null) return false;

@@ -91,7 +91,7 @@ export class ProjectWatcher {
 					return path.resolve(p);
 				}
 			});
-			watcher = fs.watch(dir, { recursive: true }, (_event, filename) => this.onEvent(filename));
+			watcher = fs.watch(dir, { recursive: true }, (eventType, filename) => this.onEvent(eventType, filename));
 		} catch (err) {
 			this.options.onError?.(err as Error);
 			return false;
@@ -109,7 +109,7 @@ export class ProjectWatcher {
 		return true;
 	}
 
-	private onEvent(filename: string | Buffer | null): void {
+	private onEvent(eventType: string, filename: string | Buffer | null): void {
 		if (this.stopped || !this.watcher) return;
 		// No filename (happens, e.g. Linux inotify): cannot filter — a missed
 		// event is the unrecoverable failure mode, so accept and debounce it.
@@ -119,7 +119,33 @@ export class ProjectWatcher {
 		}
 		const name = Buffer.isBuffer(filename) ? filename.toString("utf-8") : filename;
 		if (name !== "" && this.isNoise(name)) return;
+		if (name !== "" && this.isDirectoryChange(eventType, this.relativeToRoot(name) ?? name)) return;
 		this.scheduleKick();
+	}
+
+	/**
+	 * A `change` whose path is a DIRECTORY is metadata only (timestamps,
+	 * attributes) and carries nothing the pipeline reads: content inside a
+	 * directory always arrives as events on the children. Dropped because the
+	 * indexer itself causes them: on Windows, listing a directory updates its
+	 * NTFS last-access time and `fs.watch` reports `change <dir>` for every
+	 * folder the walk reads (issue #60). That self-trigger cost one redundant
+	 * reindex after the first run of a session, and on a slow machine it was
+	 * still running when the next session asked for a reset.
+	 *
+	 * Windows only. The cause is NTFS-specific, and this watcher's rule is that
+	 * a missed event is the one unrecoverable failure: elsewhere a directory
+	 * `change` keeps meaning "something may have changed". `rename` events on
+	 * a directory (created, deleted, moved) still kick everywhere, and an
+	 * unknown path is never dropped.
+	 */
+	private isDirectoryChange(eventType: string, rel: string): boolean {
+		if (process.platform !== "win32" || eventType !== "change" || this.watchRoot === null) return false;
+		try {
+			return fs.statSync(path.resolve(this.watchRoot, rel)).isDirectory();
+		} catch {
+			return false; // gone or unreadable: keep the event
+		}
 	}
 
 	/**

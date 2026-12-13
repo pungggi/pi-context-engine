@@ -101,7 +101,29 @@ export default function contextEngineExtension(pi: ExtensionAPI) {
 		},
 	);
 	let autoIndexTimer: NodeJS.Timeout | null = null;
-	let indexInFlight = false;
+	/**
+	 * The background run in flight and the engine it belongs to. A run
+	 * OUTLIVES its session: `session_shutdown` does not wait for it, and
+	 * `session_start` replaces the engine without a shutdown in between. So
+	 * "is something indexing?" is asked about the LIVE engine (`isIndexing`),
+	 * never by reading this record. A plain boolean let the previous session's
+	 * trailing run refuse the next session's `/context-index --reset` (issue
+	 * #60). The token names one run: a later run on the same engine takes the
+	 * record over, and whichever run settles first must not clear its successor.
+	 */
+	let inFlight: { engine: ContextEngine; token: symbol } | null = null;
+	/** Begin a background run for `eng`; the returned token is what `endIndexRun` settles. */
+	const beginIndexRun = (eng: ContextEngine): symbol => {
+		const token = Symbol("index-run");
+		inFlight = { engine: eng, token };
+		return token;
+	};
+	/** Settle the run named by `token`. A run that was superseded leaves the record to its successor. */
+	const endIndexRun = (token: symbol): void => {
+		if (inFlight?.token === token) inFlight = null;
+	};
+	/** True while a background run of the LIVE engine `eng` is in flight. */
+	const isIndexing = (eng: ContextEngine): boolean => inFlight?.engine === eng;
 	let automaticIndexBlock: AutomaticIndexFileLimitError | null = null;
 
 	/**
@@ -131,19 +153,20 @@ export default function contextEngineExtension(pi: ExtensionAPI) {
 	 * Watcher-triggered incremental reindex. Unlike `kickBackgroundIndex` this
 	 * calls `reindex({ automatic: true })` directly — the watcher must re-fire
 	 * all session, not consume a one-shot. The automatic flag enforces the same
-	 * workspace file budget as session-start indexing. Shares `indexInFlight` with the other kicks so runs
-	 * never stack; a change that arrives mid-run coalesces into exactly one
+	 * workspace file budget as session-start indexing. Shares the in-flight
+	 * record with the other kicks so runs never stack; a change that arrives
+	 * mid-run coalesces into exactly one
 	 * trailing kick, so edits made *while indexing* still land. Successful
 	 * runs stay silent (the user's own edit caused them); failures — both
 	 * rejections AND per-file errors resolved in `result.errors` — notify.
 	 */
 	const kickWatcherIndex = (eng: ContextEngine, notify?: (msg: string, level: "info" | "warning") => void) => {
 		if (engine !== eng || automaticIndexBlock) return; // session moved on, or the workspace exceeds the auto budget
-		if (indexInFlight) {
+		if (isIndexing(eng)) {
 			watcherKickPending = true;
 			return;
 		}
-		indexInFlight = true;
+		const run = beginIndexRun(eng);
 		// The fallback and error warnings below fire once per RUN, and a watcher run
 		// repeats as long as its cause does. Show an unchanged warning once.
 		const warnOnce = (text: string): void => {
@@ -176,7 +199,7 @@ export default function contextEngineExtension(pi: ExtensionAPI) {
 				}
 			})
 			.finally(() => {
-				indexInFlight = false;
+				endIndexRun(run);
 				drainWatcherKick();
 			});
 	};
@@ -247,14 +270,14 @@ export default function contextEngineExtension(pi: ExtensionAPI) {
 	/**
 	 * Kick the one-shot background index (session-start auto-index and the
 	 * first-search lazy path share this). Never stacks: `lazyIndexStarted`
-	 * guards re-entry, `indexInFlight` lets context_search say "still
+	 * guards re-entry, the in-flight record lets context_search say "still
 	 * building" instead of re-kicking, and `engine.autoIndexOnce()` is
 	 * itself one-shot per engine instance.
 	 */
 	const kickBackgroundIndex = (eng: ContextEngine, notify?: (msg: string, level: "info" | "warning") => void) => {
 		if (engine !== eng || automaticIndexBlock) return;
 		lazyIndexStarted = true;
-		indexInFlight = true;
+		const run = beginIndexRun(eng);
 		// Cold-start visibility: the first build on an empty index is the only
 		// background run that can take minutes (every file gets chunked and
 		// embedded), and it used to stay invisible until the completion line.
@@ -310,7 +333,7 @@ export default function contextEngineExtension(pi: ExtensionAPI) {
 				}
 			})
 			.finally(() => {
-				indexInFlight = false;
+				endIndexRun(run);
 				// Only a run that showed a status clears it: a quiet background run must
 				// not wipe the line of a manual /context-index still in flight.
 				if (announcedStart) indexStatus(undefined);
@@ -393,7 +416,7 @@ export default function contextEngineExtension(pi: ExtensionAPI) {
 							`Run /context-index to index manually, or ${MAX_AUTO_FILES_HINT}.`,
 					);
 				}
-				if (indexInFlight) {
+				if (isIndexing(eng)) {
 					return text(
 						`Index for ${eng.projectName} is still building in the background — retry this search in a few seconds.`,
 					);
@@ -616,18 +639,24 @@ export default function contextEngineExtension(pi: ExtensionAPI) {
 			// next search or /context-index decides, so an oversized workspace is
 			// not ambushed with a multi-minute build it just escaped.
 			if (args.includes("--reset")) {
-				if (indexInFlight) {
+				// An explicit reset always cancels the delayed startup kick, refusal or
+				// not: the timer belongs to THIS session, and leaving it armed behind a
+				// refusal let it rebuild the index the user had just asked to delete
+				// (issue #60).
+				if (autoIndexTimer) {
+					clearTimeout(autoIndexTimer);
+					autoIndexTimer = null;
+				}
+				// A run of THIS engine still writing the index: deleting under it is
+				// refused, and the user asks again once it settled. A run left over
+				// from a previous session writes a different project's index and
+				// must not block this one.
+				if (isIndexing(eng)) {
 					ctx.ui.notify(
 						"Context index: indexing is in progress — run /context-index --reset again once it finishes.",
 						"warning",
 					);
 					return;
-				}
-				// Reset also cancels the delayed startup kick. Otherwise its timer
-				// would rebuild the index immediately after the explicit delete.
-				if (autoIndexTimer) {
-					clearTimeout(autoIndexTimer);
-					autoIndexTimer = null;
 				}
 				const report = await eng.resetIndex();
 				// Free the lazy kick so the next search can rebuild (guarded by the
@@ -845,7 +874,7 @@ export default function contextEngineExtension(pi: ExtensionAPI) {
 				try {
 					url = await dashboard.start({
 						engine: () => engine,
-						indexing: () => indexInFlight,
+						indexing: () => engine !== null && isIndexing(engine),
 						port: eng.config.dashboardPort,
 					});
 				} catch (err) {

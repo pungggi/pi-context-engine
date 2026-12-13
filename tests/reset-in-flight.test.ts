@@ -142,6 +142,8 @@ function stubVec(text: string): number[] {
 }
 
 interface HeldEmbedder {
+	/** Requests held so far. Exactly one means the run under test reached its embedding and is parked there. */
+	heldRequests: () => number;
 	/** Lets the held request through, with an error: the run must FAIL, not finish on a retired engine. */
 	release: () => void;
 }
@@ -190,7 +192,7 @@ async function withHeldEmbedder<T>(fn: (stub: HeldEmbedder) => Promise<T>): Prom
 	setEnv("PCE_OLLAMA_URL", `http://127.0.0.1:${port}`);
 	setEnv("PCE_INDEX_WORKER", "0"); // deterministic: this thread, no dist needed
 	try {
-		return await fn({ release });
+		return await fn({ release, heldRequests: () => held });
 	} finally {
 		release(); // never leave a request pending behind a failed assertion
 		await new Promise<void>((resolve) => server.close(() => resolve()));
@@ -214,6 +216,9 @@ describe("/context-index --reset while an index run is in flight", () => {
 			// Project A's first build: started (it holds the pipeline lock) and
 			// held at its first content embedding.
 			await waitUntil(() => indexRunInFlight(a.storage), "project A's index run to start");
+			// Prove the run is parked, not merely started: one that failed before its
+			// first embedding would release the lock and void everything that follows.
+			await waitUntil(() => stub.heldRequests() === 1, "project A's run to be held at its embedding");
 			expect(sessionA.notices.some((n) => n.includes("building the first index"))).toBe(true);
 
 			// The session ends while the run is still going.
@@ -254,6 +259,9 @@ describe("/context-index --reset while an index run is in flight", () => {
 			// Correct refusal: deleting the stores under a run that writes THIS index.
 			expect(session.notices.some((n) => /indexing is in progress/.test(n))).toBe(true);
 
+			// The reset had to be sent inside the 2 s startup window, so the run is
+			// only proven parked now: it must have reached its held embedding.
+			await waitUntil(() => stub.heldRequests() === 1, "the watcher run to be held at its embedding");
 			stub.release();
 			await waitUntil(() => !indexRunInFlight(p.storage), "the watcher run to settle");
 			await sleep(AUTO_INDEX_DELAY_MS + 600);

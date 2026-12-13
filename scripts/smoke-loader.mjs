@@ -428,13 +428,12 @@ if (problems.length === 0) {
 					// result line will ever arrive: poll the index itself. Waiting for
 					// the notification burned this whole deadline on every run.
 					// Chunks show up before the run ends, so "rebuilt" also requires the
-					// run's pipeline lock to be gone: the status reports a held lock.
-					const rebuilt = async () => {
-						const status = textOf(
-							await tools.get("index_status").execute("t-reset-status", {}, undefined, undefined, resetCtx),
-						);
-						return /Index: [1-9]\d* chunk/.test(status) && !status.includes("Index lock: held by");
-					};
+					// run's pipeline lock file to be gone: a run holds index.lock in the
+					// storage dir from its start to its end.
+					const rebuilt = async () =>
+						/Index: [1-9]\d* chunk/.test(
+							textOf(await tools.get("index_status").execute("t-reset-status", {}, undefined, undefined, resetCtx)),
+						) && !has("index.lock");
 					const rebuildDeadline = Date.now() + 120_000;
 					while (Date.now() < rebuildDeadline && !(await rebuilt())) {
 						await new Promise((r) => setTimeout(r, 500));

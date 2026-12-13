@@ -137,7 +137,9 @@ export class ProjectWatcher {
 	 * a missed event is the one unrecoverable failure: elsewhere a directory
 	 * `change` keeps meaning "something may have changed". `rename` events on
 	 * a directory (created, deleted, moved) still kick everywhere, and an
-	 * unknown path is never dropped.
+	 * unknown path is never dropped. Without a watch root the filter is off
+	 * and every event kicks (fail-open, on purpose): the root is only null
+	 * before `start()` succeeded, when no event can arrive at all.
 	 */
 	private isDirectoryChange(eventType: string, rel: string): boolean {
 		if (process.platform !== "win32" || eventType !== "change" || this.watchRoot === null) return false;

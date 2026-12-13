@@ -631,10 +631,15 @@ npm install
 npm run check          # typecheck + unit tests
 npm run build          # dist/ for the pce bin (prepack runs this on publish)
 npm run smoke:env      # tree-sitter + sqlite-vec capability check
-npm run smoke:loader   # load the extension through pi's jiti loader
+npm run smoke:loader   # load the extension through pi's jiti loader (after the build, see below)
 npm run smoke:real-world  # index this repo with the local embedder
 npx tsx scripts/smoke-dashboard.mts  # boot the dashboard, probe every route, write a static UI preview
 ```
+
+With a fresh `dist/`, the loader smoke indexes on the compiled worker thread, as
+an npm install does. Without one it indexes on pi's own thread, which is a
+supported fallback and tests a different path. The `index thread:` line in its
+output says which one ran.
 
 ## Credits
 

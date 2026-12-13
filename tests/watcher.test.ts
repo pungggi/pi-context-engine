@@ -153,6 +153,61 @@ describe("ProjectWatcher", () => {
 		expect(kicks).toHaveBeenCalledTimes(1);
 	});
 
+	it("drops `change` events on a directory, which the indexer's own readdir raises on Windows", async () => {
+		// Issue #60: listing a directory updates its NTFS last-access time, so
+		// fs.watch reports `change <dir>` for every folder an index run walks.
+		// That self-trigger queued a redundant reindex after the first run of a
+		// session. The filter is Windows-only (the cause is NTFS-specific), and
+		// no platform reports a directory read as a change on cue, so the
+		// platform is pinned and the events are injected through the fs.watch
+		// callback instead of the OS.
+		const dir = makeTempDir("pce-watch-");
+		tempDirs.push(dir);
+		writeFiles(dir, { "src/a.ts": "export const a = 1;\n" });
+		const kicks = vi.fn();
+		let emit: ((eventType: string, filename: string | null) => void) | undefined;
+		const fakeWatcher = { on: () => fakeWatcher, close: () => undefined, unref: () => undefined };
+		vi.spyOn(fs, "watch").mockImplementation(((_target: unknown, _options: unknown, listener: unknown) => {
+			emit = listener as (eventType: string, filename: string | null) => void;
+			return fakeWatcher as unknown as fs.FSWatcher;
+		}) as unknown as typeof fs.watch);
+		const w = new ProjectWatcher(dir, { onChange: kicks, debounceMs: 60 });
+		watchers.push(w);
+		expect(w.start()).toBe(true);
+		const fire = (eventType: string, filename: string): void => emit!(eventType, filename);
+		const realPlatform = process.platform;
+		Object.defineProperty(process, "platform", { value: "win32", configurable: true });
+		try {
+			// Directory metadata only: dropped, reported relative or absolute.
+			fire("change", "src");
+			fire("change", path.join(fs.realpathSync.native(dir), "src"));
+			await sleep(300); // well past the debounce window
+			expect(kicks).not.toHaveBeenCalled();
+
+			// A file's content change still kicks.
+			fire("change", "src/a.ts");
+			await waitFor(() => (kicks.mock.calls.length >= 1 ? true : null));
+
+			// A directory created, deleted or moved is a `rename`: it kicks.
+			await sleep(150); // let the previous kick settle first
+			fire("rename", "src");
+			await waitFor(() => (kicks.mock.calls.length >= 2 ? true : null));
+
+			// An unknown path is never dropped: a missed event is the unrecoverable failure.
+			await sleep(150);
+			fire("change", "src/gone.ts");
+			await waitFor(() => (kicks.mock.calls.length >= 3 ? true : null));
+
+			// Elsewhere the same event keeps its meaning: not filtered.
+			Object.defineProperty(process, "platform", { value: "darwin", configurable: true });
+			await sleep(150);
+			fire("change", "src");
+			await waitFor(() => (kicks.mock.calls.length >= 4 ? true : null));
+		} finally {
+			Object.defineProperty(process, "platform", { value: realPlatform, configurable: true });
+		}
+	});
+
 	it("stop() cancels the pending kick and silences later events", async () => {
 		const dir = makeTempDir("pce-watch-");
 		tempDirs.push(dir);

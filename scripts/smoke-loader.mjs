@@ -89,6 +89,25 @@ for (const required of ["session_start", "before_agent_start", "tool_result", "s
 }
 
 // ── Exercise the tools against a fixture project ───────────────────────────
+
+/**
+ * Say which thread indexes, from the loader's own decision: the compiled
+ * index worker (what an npm install always ships) or pi's own thread (dist/
+ * missing or stale, or PCE_INDEX_WORKER=0). Both are valid paths, but issue
+ * #60 was diagnosed as a stale-dist problem precisely because the CI log did
+ * not say which one ran. Diagnostic only: a lookup failure is reported, never
+ * a failed smoke.
+ */
+async function reportIndexThread() {
+	try {
+		const offload = await jiti.import(path.join(root, "src", "indexer", "offload.ts"));
+		const plan = offload.resolveIndexWorker();
+		console.log(`index thread: ${plan.url ? `compiled index worker (${plan.url.pathname})` : `pi's own thread (${plan.reason})`}`);
+	} catch (err) {
+		console.log(`index thread: unknown (${err instanceof Error ? err.message : String(err)})`);
+	}
+}
+
 if (problems.length === 0) {
 	const fixture = fs.mkdtempSync(path.join(os.tmpdir(), "pce-fixture-"));
 	const storageRoot = fs.mkdtempSync(path.join(os.tmpdir(), "pce-loader-store-"));
@@ -112,8 +131,16 @@ if (problems.length === 0) {
 	const extraCleanup = [];
 
 	try {
+		await reportIndexThread();
 		const reindex = await tools.get("reindex").execute("t1", {}, undefined, undefined, ctx);
-		if (!textOf(reindex).includes("Re-index complete")) problems.push(`reindex: ${textOf(reindex)}`);
+		const reindexText = textOf(reindex);
+		if (!reindexText.includes("Re-index complete")) problems.push(`reindex: ${reindexText}`);
+		// A worker that was planned but failed to START also lands on pi's thread.
+		// Best effort only: this reads the wording of the reindex tool's note. If
+		// that wording changes, the line above is still correct and only this
+		// extra hint is lost. The smoke result never depends on it.
+		const fallback = /indexed on pi's own thread[^\n]*/.exec(reindexText);
+		if (fallback) console.log(`index thread: fallback to pi's own thread (${fallback[0]})`);
 
 		const status = await tools.get("index_status").execute("t1", {}, undefined, undefined, ctx);
 		if (!/Index: \d[\d,]* chunk/.test(textOf(status))) problems.push(`index_status: ${textOf(status)}`);
@@ -397,9 +424,19 @@ if (problems.length === 0) {
 				if (!textOf(afterReset).includes("indexing started in the background")) {
 					problems.push(`reset: lazy kick did not re-arm — ${textOf(afterReset)}`);
 				} else {
+					// The lazy kick has no notify channel (a search started it), so no
+					// result line will ever arrive: poll the index itself. Waiting for
+					// the notification burned this whole deadline on every run.
+					// Chunks show up before the run ends, so "rebuilt" also requires the
+					// run's pipeline lock file to be gone: a run holds index.lock in the
+					// storage dir from its start to its end.
+					const rebuilt = async () =>
+						/Index: [1-9]\d* chunk/.test(
+							textOf(await tools.get("index_status").execute("t-reset-status", {}, undefined, undefined, resetCtx)),
+						) && !has("index.lock");
 					const rebuildDeadline = Date.now() + 120_000;
-					while (Date.now() < rebuildDeadline && !resetNotes.some((m, i) => i > resetNotes.indexOf(deletedNote) && m.includes("Context index updated:"))) {
-						await new Promise((r) => setTimeout(r, 250));
+					while (Date.now() < rebuildDeadline && !(await rebuilt())) {
+						await new Promise((r) => setTimeout(r, 500));
 					}
 					const rebuiltSearch = await tools
 						.get("context_search")

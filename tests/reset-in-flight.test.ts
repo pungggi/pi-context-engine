@@ -149,11 +149,15 @@ interface HeldEmbedder {
 }
 
 /**
- * Ollama stub that answers everything, except the FIRST content embedding:
- * that one is held until `release()`. It belongs to the index run under test
- * (the run embeds a `_` probe first, then its chunks). Later requests — the
- * session rollup that `session_shutdown` embeds — are answered at once, so
- * shutting the session down never waits on the held run.
+ * Ollama stub that answers everything except the FIRST content embedding,
+ * which is held until `release()`. That request belongs to the index run
+ * under test (the run embeds a `_` probe first, then its chunks).
+ *
+ * Only the first one is held, on purpose. The pipeline keeps one embedding
+ * in flight, so the run is parked behind that request and sends no second
+ * batch before it returns. Every later request must pass at once:
+ * `session_shutdown` embeds the session rollup and must never wait on the
+ * held run.
  */
 async function withHeldEmbedder<T>(fn: (stub: HeldEmbedder) => Promise<T>): Promise<T> {
 	let held = 0;

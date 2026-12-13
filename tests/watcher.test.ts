@@ -178,7 +178,7 @@ describe("ProjectWatcher", () => {
 		const realPlatform = process.platform;
 		Object.defineProperty(process, "platform", { value: "win32", configurable: true });
 		try {
-		// Directory metadata only: dropped, reported relative or absolute.
+			// Directory metadata only: dropped, reported relative or absolute.
 			fire("change", "src");
 			fire("change", path.join(fs.realpathSync.native(dir), "src"));
 			await sleep(300); // well past the debounce window

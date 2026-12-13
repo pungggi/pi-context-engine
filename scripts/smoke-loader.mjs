@@ -424,10 +424,14 @@ if (problems.length === 0) {
 					// The lazy kick has no notify channel (a search started it), so no
 					// result line will ever arrive: poll the index itself. Waiting for
 					// the notification burned this whole deadline on every run.
-					const rebuilt = async () =>
-						/Index: [1-9]\d* chunk/.test(
-							textOf(await tools.get("index_status").execute("t-reset-status", {}, undefined, undefined, resetCtx)),
+					// Chunks show up before the run ends, so "rebuilt" also requires the
+					// run's pipeline lock to be gone: the status reports a held lock.
+					const rebuilt = async () => {
+						const status = textOf(
+							await tools.get("index_status").execute("t-reset-status", {}, undefined, undefined, resetCtx),
 						);
+						return /Index: [1-9]\d* chunk/.test(status) && !status.includes("Index lock: held by");
+					};
 					const rebuildDeadline = Date.now() + 120_000;
 					while (Date.now() < rebuildDeadline && !(await rebuilt())) {
 						await new Promise((r) => setTimeout(r, 500));

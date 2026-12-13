@@ -136,8 +136,11 @@ if (problems.length === 0) {
 		const reindexText = textOf(reindex);
 		if (!reindexText.includes("Re-index complete")) problems.push(`reindex: ${reindexText}`);
 		// A worker that was planned but failed to START also lands on pi's thread.
-		const ownThread = /indexed on pi's own thread — (.*)/.exec(reindexText);
-		if (ownThread) console.log(`index thread: pi's own thread instead (${ownThread[1]?.trim()})`);
+		// Best effort only: this reads the wording of the reindex tool's note. If
+		// that wording changes, the line above is still correct and only this
+		// extra hint is lost. The smoke result never depends on it.
+		const ownThread = /indexed on pi's own thread[^\n]*/.exec(reindexText);
+		if (ownThread) console.log(`index thread: pi's own thread instead (${ownThread[0]})`);
 
 		const status = await tools.get("index_status").execute("t1", {}, undefined, undefined, ctx);
 		if (!/Index: \d[\d,]* chunk/.test(textOf(status))) problems.push(`index_status: ${textOf(status)}`);

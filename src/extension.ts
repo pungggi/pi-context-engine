@@ -474,7 +474,8 @@ export default function contextEngineExtension(pi: ExtensionAPI) {
 		name: "session_timeline",
 		label: "Session Timeline",
 		description:
-			"List turn summaries for a session, oldest first. Layer 2 of progressive disclosure — " +
+			"List turn summaries for a session, oldest first. Each turn lists its captured tool calls as " +
+			"session_event(id=…) entry points. Layer 2 of progressive disclosure — " +
 			"drill into a session id returned by session_recall.",
 		parameters: Type.Object({
 			session_id: Type.String({ description: "Session id (from a session_recall hit)" }),

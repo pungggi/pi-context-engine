@@ -52,8 +52,9 @@ Ten tools the agent can call, plus seven slash commands.
 - **`record_code_area`**: store a file and what it does.
 - **`session_recall`**: search past decisions and turn summaries by topic.
   Every decision hit carries provenance (`by=agent` vs `by=owner`).
-- **`session_timeline`**: walk a session's turns, oldest first.
-- **`session_event`**: inspect the raw payload behind one turn.
+- **`session_timeline`**: walk a session's turns, oldest first. Each turn lists
+  its captured tool calls with the event ids `session_event` accepts.
+- **`session_event`**: inspect the raw payload behind one captured tool call.
 
 **Index**
 - **`index_status`**: chunk count and measured savings.

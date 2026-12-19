@@ -2,6 +2,28 @@
 
 All notable changes to `pi-context-engine`. Versions are tag-driven: pushing `vX.Y.Z` triggers CI to publish with OIDC + provenance (see `docs/PUBLISHING.md`). Date format: YYYY-MM-DD.
 
+## Unreleased
+
+### Fixed
+
+- **`session_recall` turn hits advertised an id `session_event` could not
+  answer, so layer 3 was unreachable.** A turn hit ended in
+  `→ session_event(id=N)` with the `turn_summaries` row id, but
+  `session_event` reads `tool_events`: the call returned an unrelated tool
+  call or "No event with id". `session_timeline` printed no event ids either,
+  so there was no working path from a hit to a captured payload.
+  - **Turn hits now point at layer 2**:
+    `→ session_timeline(session_id="…", limit=N)`, where `N` is the turn's
+    own number, so the default 20-turn window is never too short.
+  - **`session_timeline` lists each turn's captured tool calls under it** as
+    `· <tool> session_event(id=<tool_events.id>)`. Every id it prints is
+    answered by `session_event`. Calls without a captured payload are marked
+    `(no payload)`, because the call would only say so.
+  - **Bounded:** at most 20 event rows per turn, oldest first, the same ratio
+    the dashboard assumes. A turn with more calls says how many are not
+    listed. Payloads are still never printed at this layer, and the
+    progressive-disclosure ledger entry is unchanged.
+
 ## 0.15.0 - 2026-12-03
 
 ### Added

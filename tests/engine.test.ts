@@ -263,12 +263,40 @@ describe("ContextEngine recall drill-down (turn hit → timeline → event)", ()
 		await engine.drainCompressionQueue(10);
 
 		const recall = await engine.sessionRecall("jwt auth");
-		expect(recall).toMatch(/\[turn sid:[a-z0-9]+\|n:1\] /);
+		// Assert on the turn-hit line only: another hit kind may one day carry
+		// event ids, a turn hit never does.
+		const turnHit = recall.split("\n").find((line) => line.startsWith("- [turn sid:")) ?? "";
+		expect(turnHit).not.toBe("");
 		// Layer 2 first, with a limit that reaches this turn.
-		expect(recall).toContain(`→ session_timeline(session_id="${engine.sessionId}", limit=1)`);
+		expect(turnHit).toContain(`→ session_timeline(session_id="${engine.sessionId}", limit=1)`);
 		// A turn hit carries a turn_summaries id; session_event only answers
 		// tool_events ids, so it must never be advertised here.
-		expect(recall).not.toContain("session_event(id=");
+		expect(turnHit).not.toContain("session_event(id=");
+	});
+
+	it("advertises a limit that reaches a hit turn past the default 20-turn window", async () => {
+		const { engine } = await harness();
+		// Turn numbers are per session and the timeline lists them oldest first,
+		// so the hit's own number is the window that contains it.
+		const turns = 25;
+		for (let i = 1; i <= turns; i++) {
+			const promptNumber = engine.recordPrompt(`Zapfic${i} checkpoint ${i}`);
+			engine.enqueueTurnCompression(promptNumber);
+		}
+		await engine.drainCompressionQueue(turns + 5);
+
+		const deep = turns - 2;
+		const recall = await engine.sessionRecall(`zapfic${deep}`);
+		const hit = recall.split("\n").find((line) => line.includes(`|n:${deep}] `));
+		expect(hit).toBeDefined();
+		const limit = Number(/limit=(\d+)/.exec(hit ?? "")?.[1]);
+		expect(limit).toBe(deep);
+
+		const deepTurn = new RegExp(`turn\\s+${deep}\\b`);
+		expect(engine.sessionTimeline(engine.sessionId, limit)).toMatch(deepTurn);
+		// The default window stops short of the hit, which is why the hit
+		// passes a limit instead of a bare session_timeline call.
+		expect(engine.sessionTimeline(engine.sessionId)).not.toMatch(deepTurn);
 	});
 
 	it("lists a turn's captured tool events under it, with ids session_event answers", async () => {

@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it } from "vitest";
 import fs from "node:fs";
 import path from "node:path";
-import { ContextEngine } from "../src/engine.js";
+import { ContextEngine, TIMELINE_EVENTS_PER_TURN } from "../src/engine.js";
 import { LocalBackend } from "../src/storage/local-backend.js";
 import { defaultConfig, type Config } from "../src/config.js";
 import { makeFakeEmbedder, makeTempDir, rmrf, writeFiles, SAMPLE_REPO } from "./helpers.js";
@@ -246,6 +246,160 @@ describe("ContextEngine memory", () => {
 		const body = engine.sessionEvent(row.id);
 		expect(body).toContain("file body here");
 		expect(body).toContain("read");
+	});
+});
+
+describe("ContextEngine recall drill-down (turn hit → timeline → event)", () => {
+	it("points turn hits at session_timeline, never at session_event with a turn id", async () => {
+		const { engine } = await harness();
+		const promptNumber = engine.recordPrompt("Adopt JWT for auth because session cookies broke mobile clients.");
+		engine.recordToolEvent(
+			"read",
+			JSON.stringify({ file_path: "src/auth.py" }),
+			"def verify_token(token)",
+			promptNumber,
+		);
+		engine.enqueueTurnCompression(promptNumber);
+		await engine.drainCompressionQueue(10);
+
+		const recall = await engine.sessionRecall("jwt auth");
+		expect(recall).toMatch(/\[turn sid:[a-z0-9]+\|n:1\] /);
+		// Layer 2 first, with a limit that reaches this turn.
+		expect(recall).toContain(`→ session_timeline(session_id="${engine.sessionId}", limit=1)`);
+		// A turn hit carries a turn_summaries id; session_event only answers
+		// tool_events ids, so it must never be advertised here.
+		expect(recall).not.toContain("session_event(id=");
+	});
+
+	it("lists a turn's captured tool events under it, with ids session_event answers", async () => {
+		const { engine } = await harness();
+		const memory = engine.getMemory()!;
+		const promptNumber = engine.recordPrompt("look at payments");
+		engine.recordToolEvent("read", JSON.stringify({ file_path: "src/payments.py" }), "file body here", promptNumber);
+		engine.recordToolEvent("bash", JSON.stringify({ command: "npm test" }), "3 failed, 16 passed", promptNumber);
+		engine.enqueueTurnCompression(promptNumber);
+		await engine.drainCompressionQueue(10);
+		const eventIds = (memory.db.prepare("SELECT id FROM tool_events ORDER BY id").all() as { id: number }[]).map(
+			(r) => r.id,
+		);
+
+		const timeline = engine.sessionTimeline(engine.sessionId);
+		// The layer-2 ledger entry is kept: served = the rendered text, the
+		// counterfactual = the session's full payload dump. Read before the
+		// sessionEvent calls below append their own layer-3 entries.
+		const ledger = memory.db
+			.prepare("SELECT served, meta FROM savings_log WHERE bucket = 'progressive_disclosure' ORDER BY id DESC LIMIT 1")
+			.get() as { served: number; meta: string };
+		expect(JSON.parse(ledger.meta)).toMatchObject({ layer: "timeline", session_id: engine.sessionId });
+		expect(ledger.served).toBeGreaterThan(0);
+
+		const advertised = [...timeline.matchAll(/session_event\(id=(\d+)\)/g)].map((m) => Number(m[1]));
+		// The real tool_events ids, in call order, nothing invented in between.
+		expect(advertised).toEqual(eventIds);
+		for (const id of advertised) {
+			const body = engine.sessionEvent(id);
+			expect(body).not.toMatch(/No event with id/);
+			expect(body).toContain(`event ${id} ·`);
+		}
+		expect(engine.sessionEvent(eventIds[0]!)).toContain("file body here");
+
+		// Event rows sit under their own turn line, after it.
+		const turnLineAt = timeline.indexOf("\n  turn   1 ");
+		const eventsAt = timeline.indexOf(
+			`\n      · read session_event(id=${eventIds[0]})\n      · bash session_event(id=${eventIds[1]})`,
+		);
+		expect(turnLineAt).toBeGreaterThan(-1);
+		expect(eventsAt).toBeGreaterThan(turnLineAt);
+		// No payload text leaks into layer 2.
+		expect(timeline).not.toContain("file body here");
+	});
+
+	it("marks events without a captured payload, and session_event still says so", async () => {
+		const { engine } = await harness();
+		const memory = engine.getMemory()!;
+		const promptNumber = engine.recordPrompt("look around");
+		engine.recordToolEvent("ls", JSON.stringify({ path: "src" }), "payments.py", promptNumber);
+		engine.enqueueTurnCompression(promptNumber);
+		await engine.drainCompressionQueue(10);
+		// A descriptor-only row: nothing was ever captured for it.
+		const inserted = memory.db
+			.prepare(
+				"INSERT INTO tool_events (session_id, prompt_number, tool_name, payload_id, summary, created_at_epoch, created_at) VALUES (?, ?, 'grep', NULL, 'grep (0KB)', 0, '')",
+			)
+			.run(engine.sessionId, promptNumber);
+		const noPayloadId = Number(inserted.lastInsertRowid);
+		const lsId = (memory.db.prepare("SELECT id FROM tool_events WHERE tool_name = 'ls'").get() as { id: number }).id;
+
+		const timeline = engine.sessionTimeline(engine.sessionId);
+		expect(timeline).toContain(`· grep session_event(id=${noPayloadId}) (no payload)`);
+		// The captured row stays unmarked: its line ends right after the call.
+		expect(timeline).toContain(`\n      · ls session_event(id=${lsId})\n`);
+		expect(engine.sessionEvent(noPayloadId)).toMatch(/has no captured payload/);
+	});
+
+	it("caps the event rows per turn and says how many are not listed", async () => {
+		const { engine } = await harness();
+		const promptNumber = engine.recordPrompt("many calls");
+		const extra = 5;
+		for (let i = 0; i < TIMELINE_EVENTS_PER_TURN + extra; i++) {
+			engine.recordToolEvent("bash", JSON.stringify({ command: `echo ${i}` }), `out ${i}`, promptNumber);
+		}
+		engine.enqueueTurnCompression(promptNumber);
+		await engine.drainCompressionQueue(10);
+
+		const timeline = engine.sessionTimeline(engine.sessionId);
+		const listed = [...timeline.matchAll(/session_event\(id=(\d+)\)/g)].map((m) => Number(m[1]));
+		// Oldest first, bounded, and the remainder is counted rather than hidden.
+		expect(listed).toHaveLength(TIMELINE_EVENTS_PER_TURN);
+		expect(listed).toEqual([...listed].sort((a, b) => a - b));
+		expect(timeline).toContain(`\n      … ${extra} more events in this turn not listed`);
+	});
+
+	it("lists only the requested session's events, and only under the turns shown", async () => {
+		const { engine, projectDir, storageRoot } = await harness();
+		const memory = engine.getMemory()!;
+		const record = (turn: number, tool: string, input: Record<string, string>, output: string) => {
+			engine.recordToolEvent(tool, JSON.stringify(input), output, turn);
+			engine.enqueueTurnCompression(turn);
+		};
+		record(engine.recordPrompt("first turn"), "read", { file_path: "turn1.ts" }, "one");
+		record(engine.recordPrompt("second turn"), "bash", { command: "echo two" }, "two");
+		record(engine.recordPrompt("third turn"), "edit", { path: "turn3.ts" }, "");
+
+		// A second session on the same project shares memory.db, so its event
+		// ids interleave with this session's.
+		const peer = new ContextEngine({
+			projectDir,
+			config: { ...defaultConfig(), storagePath: storageRoot },
+		});
+		engines.push(peer);
+		const peerTurn = peer.recordPrompt("peer turn");
+		peer.recordToolEvent("write", JSON.stringify({ file_path: "peer.ts" }), "", peerTurn);
+
+		await engine.drainCompressionQueue(10);
+		const ownIds = (
+			memory.db.prepare("SELECT id FROM tool_events WHERE session_id = ? ORDER BY id").all(engine.sessionId) as {
+				id: number;
+			}[]
+		).map((r) => r.id);
+		const peerIds = (
+			memory.db.prepare("SELECT id FROM tool_events WHERE session_id = ?").all(peer.sessionId) as { id: number }[]
+		).map((r) => r.id);
+		expect(ownIds).toHaveLength(3);
+		expect(peerIds).toHaveLength(1);
+
+		const full = engine.sessionTimeline(engine.sessionId);
+		const listed = [...full.matchAll(/session_event\(id=(\d+)\)/g)].map((m) => Number(m[1]));
+		expect(listed).toEqual(ownIds);
+		expect(full).not.toContain(`session_event(id=${peerIds[0]})`);
+
+		// `limit` bounds the turns, and the event rows follow: turn 3's event is
+		// not listed when only the first two turns are.
+		const firstTwo = engine.sessionTimeline(engine.sessionId, 2);
+		expect(firstTwo).not.toMatch(/turn\s+3\b/);
+		expect(firstTwo).toContain(`session_event(id=${ownIds[0]})`);
+		expect(firstTwo).toContain(`session_event(id=${ownIds[1]})`);
+		expect(firstTwo).not.toContain(`session_event(id=${ownIds[2]})`);
 	});
 });
 

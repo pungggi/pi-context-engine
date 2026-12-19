@@ -47,6 +47,18 @@ const RRF_K = 60;
 const TLDR_TOP_N = 10;
 const RECALL_DISPLAY_CAP_DEFAULT = 7;
 const EVENT_PAYLOAD_READ_CAP = 4_000;
+/** Most tool-event rows `sessionTimeline` lists under one turn. Same ratio as
+ * the dashboard's `MemoryDb.sessionDetail` (20 events per turn): a 200-turn
+ * timeline stays under 4,000 rows and one runaway turn cannot flood the
+ * layer-2 overview. A turn with more events says how many are not listed. */
+export const TIMELINE_EVENTS_PER_TURN = 20;
+
+/** One turn's tool events as `sessionTimeline` lists them. */
+interface TimelineTurnEvents {
+	listed: { id: number; toolName: string; hasPayload: boolean }[];
+	/** Events captured for the turn, listed or not. */
+	total: number;
+}
 
 /** Files this extension itself creates — never worth returning as "code". */
 const PCE_CONFIG_PREFIXES = [".pi/", ".mcp.json", ".context-engine.yaml"];
@@ -1498,7 +1510,12 @@ export class ContextEngine {
 			if (!r) continue;
 			const recency = humaniseRelativeTime(r.created_at_epoch);
 			let tail = recency ? ` · ${recency}` : "";
-			tail += ` · → session_event(id=${r.id})`;
+			// Layer 2, never layer 3: this row id belongs to turn_summaries, which
+			// sessionEvent cannot answer. The timeline lists the turn's real
+			// tool_events ids. `limit` must reach the turn: turns are listed
+			// oldest first, 20 at a time by default, and the turn's own number
+			// always covers it.
+			tail += ` · → session_timeline(session_id="${r.session_id}", limit=${r.prompt_number})`;
 			out.push(`[turn sid:${r.session_id}|n:${r.prompt_number}] ${expand(r.summary)}${tail}`);
 		}
 		return out;
@@ -1538,8 +1555,25 @@ export class ContextEngine {
 			header.push(`started: ${meta.started_at}  ended: ${meta.ended_at ?? "—"}`);
 			if (meta.rollup_summary) header.push(`rollup: ${expand(meta.rollup_summary)}`);
 		}
+		const eventsByTurn = this.timelineToolEvents(memory, sessionId, rows.map((r) => r.prompt_number));
 		const body = rows
-			.map((r) => `  turn ${String(r.prompt_number).padStart(3)} [${r.tier}] ${expand(r.summary ?? "")}`)
+			.flatMap((r) => {
+				const lines = [`  turn ${String(r.prompt_number).padStart(3)} [${r.tier}] ${expand(r.summary ?? "")}`];
+				const turn = eventsByTurn.get(r.prompt_number);
+				// Layer-3 entry points: every id printed here is a tool_events.id that
+				// sessionEvent answers. A row without payload says so, because the
+				// call would only return that message.
+				for (const event of turn?.listed ?? []) {
+					lines.push(
+						`      · ${event.toolName} session_event(id=${event.id})${event.hasPayload ? "" : " (no payload)"}`,
+					);
+				}
+				const omitted = (turn?.total ?? 0) - (turn?.listed.length ?? 0);
+				if (omitted > 0) {
+					lines.push(`      … ${omitted} more event${omitted === 1 ? "" : "s"} in this turn not listed`);
+				}
+				return lines;
+			})
 			.join("\n");
 		const text = header.length > 0 ? header.join("\n") + "\n\n" + body : body;
 
@@ -1562,6 +1596,51 @@ export class ContextEngine {
 			// accounting is best-effort
 		}
 		return text;
+	}
+
+	/**
+	 * The tool events under the given turns, for the timeline's layer-3 entry
+	 * points. Bounded twice: only the listed turns are read (at most 200
+	 * prompt numbers, so the IN-list stays far below SQLite's variable
+	 * ceiling), and each turn contributes at most `TIMELINE_EVENTS_PER_TURN`
+	 * rows, oldest first. `total` is the turn's full count, so the caller can
+	 * say how many rows it left out.
+	 */
+	private timelineToolEvents(
+		memory: MemoryDb,
+		sessionId: string,
+		promptNumbers: readonly number[],
+	): Map<number, TimelineTurnEvents> {
+		const byTurn = new Map<number, TimelineTurnEvents>();
+		if (promptNumbers.length === 0) return byTurn;
+		const placeholders = promptNumbers.map(() => "?").join(",");
+		const rows = memory.db
+			.prepare(
+				`SELECT id, tool_name, prompt_number, has_payload, total FROM (
+					SELECT te.id, te.tool_name, te.prompt_number,
+						(te.payload_id IS NOT NULL) AS has_payload,
+						COUNT(*) OVER (PARTITION BY te.prompt_number) AS total,
+						ROW_NUMBER() OVER (PARTITION BY te.prompt_number ORDER BY te.id) AS rn
+					FROM tool_events te
+					WHERE te.session_id = ? AND te.prompt_number IN (${placeholders})
+				) WHERE rn <= ? ORDER BY prompt_number ASC, id ASC`,
+			)
+			.all(sessionId, ...promptNumbers, TIMELINE_EVENTS_PER_TURN) as {
+			id: number;
+			tool_name: string;
+			prompt_number: number;
+			has_payload: number;
+			total: number;
+		}[];
+		for (const row of rows) {
+			let turn = byTurn.get(row.prompt_number);
+			if (!turn) {
+				turn = { listed: [], total: Number(row.total) };
+				byTurn.set(row.prompt_number, turn);
+			}
+			turn.listed.push({ id: Number(row.id), toolName: row.tool_name, hasPayload: Number(row.has_payload) === 1 });
+		}
+		return byTurn;
 	}
 
 	sessionEvent(eventId: number): string {

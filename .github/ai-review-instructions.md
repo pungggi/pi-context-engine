@@ -31,7 +31,7 @@ Der Bot liest diese Datei vom PR-Head. Kurze, konkrete Regeln, eine pro Zeile.
 - Manifest-Checkpoints werden während Migration/Store-Reset unterdrückt (Review-Fix PR #21) — Absicht, kein vergessener Save.
 - Der automatische Index-Lauf hat eine Dateibudget-Grenze (`indexer.max_auto_files`); manuelle `/context-index` umgeht sie bewusst.
 - `realpathSync.native` im Watcher ist Windows-8.3-Hardening (sonst libuv-Absturz) — nicht refactorbar.
+- `expand_chunk`, `related_context`, `index_status` und `reindex` sind absichtlich `exposure: "codemode"` (Prompt-Kosten): registriert und aus Codemode-Skripten aufrufbar, aber nicht deklariert. Dass der Overflow-Hinweis von `context_search` die Skript-Form (`tools.expand_chunk(...)`) druckt, ist Absicht. Die ausführliche Such-Guidance liegt im Skill `skills/context-search/SKILL.md`; Budgets prüft `tests/prompt-cost.test.ts`.
 - Dashboard ist read-only und nur an 127.0.0.1 gebunden (Host-Header-Guard gegen DNS-Rebinding) — kein fehlendes Auth-Feature.
 - `parserInitPromise`/`languageCache`/`cachedParserError` setzen abgelehnte bzw. fehlgeschlagene Ergebnisse zurück bzw. caching bewusst (Self-Heal, kein Toast-Spam) — Absicht, kein Race.
 - Kein `pi`/`web-tree-sitter`-Version-Bump im PR-Window erwarten: Loader-Kontext-Fixes sind Teil des Stubs-Themas.
-- `expand_chunk`, `related_context`, `index_status` und `reindex` sind absichtlich `exposure: "codemode"` (Prompt-Kosten): registriert und aus Codemode-Skripten aufrufbar, aber nicht deklariert. Dass der Overflow-Hinweis von `context_search` die Skript-Form (`tools.expand_chunk(...)`) druckt, ist Absicht. Die ausführliche Such-Guidance liegt im Skill `skills/context-search/SKILL.md`; Budgets prüft `tests/prompt-cost.test.ts`.

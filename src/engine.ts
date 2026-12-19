@@ -1604,7 +1604,10 @@ export class ContextEngine {
 	 * prompt numbers, so the IN-list stays far below SQLite's variable
 	 * ceiling), and each turn contributes at most `TIMELINE_EVENTS_PER_TURN`
 	 * rows, oldest first. `total` is the turn's full count, so the caller can
-	 * say how many rows it left out.
+	 * say how many rows it left out. The bound uses window functions
+	 * (SQLite >= 3.25); better-sqlite3 bundles its own SQLite, so only a
+	 * dependency bump can drop them, and `scripts/smoke-env.mjs` asserts the
+	 * capability in CI.
 	 */
 	private timelineToolEvents(
 		memory: MemoryDb,

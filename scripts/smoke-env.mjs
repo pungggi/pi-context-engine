@@ -1,10 +1,12 @@
 /**
- * Environment smoke test — verifies the two native capabilities the package
+ * Environment smoke test — verifies the native capabilities the package
  * depends on, without touching the network:
  *
  *   1. web-tree-sitter + the grammars it loads (tree-sitter-wasms, plus the
  *      vendored AL grammar): every grammar inside the runtime's ABI range
  *   2. better-sqlite3 + the sqlite-vec extension (vec0 + FTS5)
+ *   3. SQLite window functions, which bound the event rows per turn in the
+ *      session timeline (COUNT(*) OVER / ROW_NUMBER() OVER)
  *
  *   node scripts/smoke-env.mjs
  *
@@ -92,6 +94,21 @@ try {
 	if (db.prepare("SELECT id FROM f WHERE f MATCH ?").all('"payment"').length !== 1) {
 		throw new Error("FTS5 match failed");
 	}
+	// Window functions (SQLite >= 3.25). better-sqlite3 bundles its own SQLite,
+	// so only a dependency bump can lose them: fail here, not in
+	// sessionTimeline at runtime.
+	try {
+		const windowed = db
+			.prepare(
+				"SELECT COUNT(*) OVER (PARTITION BY id) AS total, ROW_NUMBER() OVER (PARTITION BY id ORDER BY id) AS rn FROM f",
+			)
+			.all();
+		if (windowed.length !== 1 || windowed[0].total !== 1 || windowed[0].rn !== 1) {
+			throw new Error(`unexpected result ${JSON.stringify(windowed)}`);
+		}
+	} catch (err) {
+		throw new Error(`window functions unavailable: ${err.message}`);
+	}
 	db.close();
 	fs.rmSync(dbFile, { force: true });
 } catch (err) {
@@ -103,4 +120,4 @@ if (failures.length > 0) {
 	for (const f of failures) console.error(`  - ${f}`);
 	process.exit(1);
 }
-console.log(`OK: ${grammars.length} grammars parsed (ABI [${MIN_COMPATIBLE_VERSION}, ${LANGUAGE_VERSION}]) · sqlite-vec + FTS5 working`);
+console.log(`OK: ${grammars.length} grammars parsed (ABI [${MIN_COMPATIBLE_VERSION}, ${LANGUAGE_VERSION}]) · sqlite-vec + FTS5 + window functions working`);

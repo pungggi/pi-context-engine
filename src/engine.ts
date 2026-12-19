@@ -1836,7 +1836,7 @@ export class ContextEngine {
 				? `${chunks.toLocaleString()} chunks indexed and searchable via context_search.`
 				: this.config.indexerAutoIndex
 					? "Index is empty — a background index starts automatically at session start (indexer.auto_index); retry context_search shortly."
-					: "Index is empty — run /context-index (or call reindex) to build it.",
+					: "Index is empty — run /context-index (or call reindex from a codemode script) to build it.",
 		);
 		return lines.join("\n");
 	}
@@ -1858,8 +1858,10 @@ export function formatResults(inline: Chunk[], overflow: Chunk[]): string {
 	if (overflow.length > 0) {
 		const lines = [`\n---\n${overflow.length} more result(s) available (not shown to save tokens):`];
 		for (const chunk of overflow) {
+			// expand_chunk is codemode-only (not declared), so print the script call
+			// form: a direct `expand_chunk(...)` call would not reach the tool.
 			lines.push(
-				`  expand_chunk(chunk_id="${chunk.id}")  → ${chunk.filePath}:${chunk.startLine} (confidence: ${chunk.confidenceScore.toFixed(2)})`,
+				`  tools.expand_chunk({ chunk_id: "${chunk.id}" })  → ${chunk.filePath}:${chunk.startLine} (confidence: ${chunk.confidenceScore.toFixed(2)})`,
 			);
 		}
 		parts.push(lines.join("\n"));

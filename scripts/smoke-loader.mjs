@@ -153,7 +153,22 @@ if (problems.length === 0) {
 			);
 			const section = promptOptions.sections["context_search_guidelines"];
 			if (!section) problems.push("guidance section not injected while context_search selected");
-			else if (!section.includes("/context-index")) problems.push("guidance section missing index lifecycle text");
+			else if (!section.includes("`context-search`")) {
+				problems.push("guidance section does not point at the context-search skill");
+			}
+		}
+
+		// The detail lives in the bundled skill. pi discovers it from the package
+		// manifest, so the manifest path must hold a SKILL.md of that name. (Loading
+		// it through pi's own loader is covered by tests/prompt-cost.test.ts.)
+		const manifest = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8"));
+		const skillFile = path.join(root, "skills", "context-search", "SKILL.md");
+		if (!manifest.pi?.skills?.includes("./skills/context-search")) {
+			problems.push("package.json: pi.skills does not list ./skills/context-search");
+		}
+		if (!fs.existsSync(skillFile)) problems.push("skill file missing: skills/context-search/SKILL.md");
+		else if (!/^name: context-search$/m.test(fs.readFileSync(skillFile, "utf8"))) {
+			problems.push("skill frontmatter does not declare name: context-search");
 		}
 
 		// ── Cold-start visibility (follow-up to #11) ─────────────────────────

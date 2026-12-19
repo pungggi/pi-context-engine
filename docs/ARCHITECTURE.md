@@ -7,6 +7,7 @@ How the pieces fit together, and where to change what.
 ```
 pi session
   └─ extension.ts          tools, commands, lifecycle events
+       ├─ skills/context-search/SKILL.md   query guidance the model reads on demand
        └─ engine.ts        stateful core: owns every resource for one project
             ├─ indexer/    walk → chunk → embed → ingest
             ├─ retrieval/  vector + BM25 + RRF + confidence
@@ -19,14 +20,14 @@ pi session
 
 | Module | Responsibility | Ported from (upstream) |
 |---|---|---|
-| `extension.ts` | Pi integration: 10 tools, 3 commands, 4 events | `integration/mcp_server.py` |
+| `extension.ts` | Pi integration: 6 declared + 4 codemode-only tools, 7 commands, 6 events | `integration/mcp_server.py` |
 | `engine.ts` | Per-project state, savings accounting, recall | `integration/mcp_server.py` |
 | `indexer/pipeline.ts` | Walk, chunk, embed, ingest, prune, git history | `indexer/pipeline.py` |
 | `indexer/chunker.ts` | tree-sitter AST chunking, import extraction | `indexer/chunker.py` |
 | `indexer/embedder.ts` | Ollama + local ONNX backends, selection | `indexer/embedder.py` |
 | `indexer/secrets.ts` | Secret filename skip, content redaction, PII scrub | `indexer/secrets.py` |
 | `retrieval/retriever.ts` | RRF merge, confidence blend, graph expansion | `retrieval/retriever.py` |
-| `guidance.ts` | Query-formulation system-prompt section (config-gated) | upstream's session-start tool instructions |
+| `guidance.ts` | Short query-formulation section (config-gated); the detail lives in `skills/context-search` | upstream's session-start tool instructions |
 | `compression/compressor.ts` | Truncation signatures, Ollama summaries, quality gate | `compression/*` |
 | `memory/db.ts` | Schema, vec recall, savings ledger, retention | `memory/db.py` |
 | `memory/grammar.ts` | Deterministic prose compression | `memory/grammar.py` |
@@ -73,11 +74,19 @@ contending with embedding writes. Upstream made the same split.
 - **Best-effort everywhere it must not crash.** Savings accounting, audit logs,
   session capture and shutdown all swallow their own errors: an instrumentation
   problem must never break a tool response.
-- **Guidance pays for its tokens or does not ship.** The ~900-token section is
-  injected only when `context_search` is in the run's selected tools *and*
-  `guidance.enabled` is true, through `sections` (replayable, diffable) rather
-  than a forced prompt replacement. Users who count prompt tokens opt out with
-  one config line.
+- **Guidance pays for its tokens or does not ship.** The section is about 120
+  tokens and is injected only when `context_search` is in the run's selected
+  tools *and* `guidance.enabled` is true, through `sections` (replayable,
+  diffable) rather than a forced prompt replacement. The detail sits in the
+  bundled `context-search` skill, which the model reads only when a search
+  needs it. Users who count prompt tokens opt out with one config line.
+- **Low-use tools are not declared.** `expand_chunk`, `related_context`,
+  `index_status` and `reindex` are `exposure: "codemode"`: registered and
+  callable from scripts, listed by name in the `codemode` section, but their
+  schemas cost no prompt tokens. Text that points the model at them (the
+  `context_search` overflow list, the tool rules) must show the script call
+  form, because a direct call is not declared. `tests/prompt-cost.test.ts`
+  bounds the declared schemas and the skill listing.
 
 ## Degradation paths
 

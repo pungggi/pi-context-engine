@@ -37,14 +37,15 @@ runs fixed queries. Run it yourself; nothing is cherry-picked.
 
 ## What you get
 
-Ten tools the agent can call, plus seven slash commands.
+Six tools the agent can call directly, four more it reaches from codemode
+scripts, plus seven slash commands.
 
 **Search**
 - **`context_search`**: hybrid vector + BM25 retrieval with confidence scores.
   The system prompt tells the agent to prefer it over `grep`/`read` for questions.
-- **`expand_chunk`**: full source for a compressed hit, when the snippet is not enough.
-- **`related_context`**: code reachable through `imports`/`defines`/`calls`
-  graph edges, ordered by symbol-level centrality so hub symbols come first.
+- **`expand_chunk`, `related_context`** (codemode scripts): full source for a
+  compressed hit; code reachable through `imports`/`defines`/`calls` graph
+  edges, ordered by symbol-level centrality so hub symbols come first.
   Markdown links add `references` edges, so notes reach their linked pages too.
 
 **Memory**
@@ -57,22 +58,41 @@ Ten tools the agent can call, plus seven slash commands.
 - **`session_event`**: inspect the raw payload behind one captured tool call.
 
 **Index**
-- **`index_status`**: chunk count and measured savings.
-- **`reindex`**: refresh a path or the whole project.
+- **`index_status`, `reindex`** (codemode scripts): chunk count and measured
+  savings; refresh a path or the whole project.
 
 Commands: `/context-index [--full] [--reset]`, `/context-status`, `/context-savings`,
 `/context-usage`, `/context-warmup`, `/context-dashboard`, `/context-decide`.
 
-**Shipped guidance.** The package also injects a ~900-token guidance section
-into the system prompt while `context_search` is active: how to formulate
-queries, when *not* to search, how to read confidence and overflow markers,
-and the index lifecycle.
+**Codemode-only tools.** `expand_chunk`, `related_context`, `index_status` and
+`reindex` are registered with `exposure: "codemode"`. They are not declared to
+the model, so their schemas cost no prompt tokens, and a direct call fails.
+
+- **How the agent calls them:** from a `codemode` script, for example
+  `await tools.expand_chunk({ chunk_id })`. The `codemode` section lists them by name.
+- **Why:** in the maintainer's 30-day usage log `expand_chunk` and
+  `related_context` were never called, `index_status` and `reindex` in at most
+  two sessions, while every session paid for all four schemas.
+- **Requirement:** the `codemode` tool must be active (`defaultTools:
+  ["+codemode"]`). Without it the agent cannot reach the four tools. The slash
+  commands keep working for you.
+- **Scope and opt-out:** this applies to new sessions. A session resumed from a
+  transcript that declared the four keeps them until it ends. To declare one
+  again, add it to `defaultTools`, for example `"+reindex"`.
+
+**Shipped guidance.** While `context_search` is active, the package injects a
+short guidance section of about 120 tokens into the system prompt: when to
+search, how to phrase a query, that hits are expanded from codemode scripts,
+and to read a file before editing it. The detail (query examples, iterative
+search, confidence and overflow markers, index lifecycle) ships as the
+`context-search` skill and is read only when a search needs it.
 
 - **Why it ships:** retrieval only saves tokens when queries are good, and
   these rules describe this package's own semantics. Keeping them in the tool
   description alone would leave every user guessing.
 - **Cost-aware gate:** the section appears only while the tool is selected, and
-  `guidance.enabled: false` turns it off entirely for prompt-lean setups.
+  `guidance.enabled: false` turns it off. The skill stays listed by pi like any
+  other package skill; set `"skills": []` on this package to drop it as well.
 - **Structured, not forced:** it is written to `systemPromptOptions.sections`,
   so pi replays and diffs it like any other section instead of freezing the
   whole prompt.
@@ -466,7 +486,7 @@ retrieval:
   rerank_model: Xenova/ms-marco-MiniLM-L-6-v2
   rerank_topn: 30
 guidance:
-  enabled: true          # inject context_search guidance into the system prompt
+  enabled: true          # inject the short context_search guidance section into the system prompt
 compression:
   level: standard        # minimal | standard | full
   ollama_url: http://localhost:11434

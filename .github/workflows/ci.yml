@@ -59,6 +59,13 @@ jobs:
           # gets its own under this key. `~` expands via homedir on Windows.
           path: ~/.pi-context-engine/models
           key: pce-embedding-model-v1
+      # Build first, explicitly: the smoke must exercise the thread an npm
+      # install uses. pi loads the TypeScript sources through jiti, but the
+      # index worker cannot, so a missing or stale dist/ silently indexes on
+      # pi's own thread instead. `npm test` happens to build dist/ in its
+      # global setup; this makes it a precondition instead of an ordering
+      # accident, and the smoke logs which thread it got (issue #60).
+      - run: npm run build
       - run: npm run smoke:loader
 
       # Guard the published tarball. This package ships raw .ts source (pi loads

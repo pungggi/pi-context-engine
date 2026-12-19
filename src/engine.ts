@@ -1512,9 +1512,11 @@ export class ContextEngine {
 			let tail = recency ? ` · ${recency}` : "";
 			// Layer 2, never layer 3: this row id belongs to turn_summaries, which
 			// sessionEvent cannot answer. The timeline lists the turn's real
-			// tool_events ids. `limit` must reach the turn: turns are listed
-			// oldest first, 20 at a time by default, and the turn's own number
-			// always covers it.
+			// tool_events ids. `limit` counts listed turns, not turn numbers. It
+			// still reaches the turn because sessionTimeline lists every turn
+			// summary of the session, oldest first and unfiltered, which puts
+			// the turn at row position <= its prompt_number. A filter in that
+			// listing would break this affordance.
 			tail += ` · → session_timeline(session_id="${r.session_id}", limit=${r.prompt_number})`;
 			out.push(`[turn sid:${r.session_id}|n:${r.prompt_number}] ${expand(r.summary)}${tail}`);
 		}
@@ -1604,10 +1606,11 @@ export class ContextEngine {
 	 * prompt numbers, so the IN-list stays far below SQLite's variable
 	 * ceiling), and each turn contributes at most `TIMELINE_EVENTS_PER_TURN`
 	 * rows, oldest first. `total` is the turn's full count, so the caller can
-	 * say how many rows it left out. The bound uses window functions
-	 * (SQLite >= 3.25); better-sqlite3 bundles its own SQLite, so only a
-	 * dependency bump can drop them, and `scripts/smoke-env.mjs` asserts the
-	 * capability in CI.
+	 * say how many rows it left out; every event of the listed turns is read
+	 * for it, the cap bounds what is returned, not what is scanned. The bound
+	 * uses window functions (SQLite >= 3.25); better-sqlite3 bundles its own
+	 * SQLite, so only a dependency bump can drop them, and
+	 * `scripts/smoke-env.mjs` asserts the capability in CI.
 	 */
 	private timelineToolEvents(
 		memory: MemoryDb,

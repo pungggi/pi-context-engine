@@ -4,6 +4,47 @@ All notable changes to `pi-context-engine`. Versions are tag-driven: pushing `vX
 
 ## Unreleased
 
+### Changed
+
+- **Four low-use tools are no longer declared to the model.** `expand_chunk`,
+  `related_context`, `index_status` and `reindex` are registered with
+  `exposure: "codemode"`: callable from codemode scripts
+  (`await tools.expand_chunk({ chunk_id })`) and listed by name in the
+  `codemode` section, but their schemas (about 283 tokens) no longer take
+  prompt tokens on every request.
+  - **Why:** in the maintainer's 30-day usage log (153 sessions)
+    `expand_chunk` and `related_context` were never called, and `index_status`
+    and `reindex` in at most two sessions, while every session paid for all
+    four.
+  - **Callers:** a direct call no longer works. When `context_search` lists
+    hits to expand, it now prints the script call form, and the tool's rules
+    say the same. The `/context-index` and `/context-status` commands are
+    unchanged.
+  - **Requirement:** the `codemode` tool must be active in the session
+    (`defaultTools: ["+codemode"]`); without it the model cannot reach the
+    four tools. `exposure` exists since pi 0.99.
+  - **Scope:** new sessions. A session resumed from a transcript that
+    declared the four keeps them declared until it ends. To declare one
+    again, add it to `defaultTools`, for example `"+reindex"`.
+- **The always-on guidance section shrank from about 1,150 tokens to about
+  120.** It keeps the rules a model cannot infer from the tool description.
+  The detail (when to search, query examples, confidence and overflow markers,
+  iterative search, index lifecycle) moved to the bundled `context-search`
+  skill under `skills/`, which pi lists and the model reads only when a
+  search needs it. The listing costs about 125 tokens per request.
+  - **Config:** `guidance.enabled` keeps its meaning; `false` injects no
+    section. The skill is listed by pi like any package skill. Set
+    `"skills": []` on this package in settings to drop it as well.
+- **Shorter descriptions** for `context_search`, `session_recall`,
+  `session_timeline` and `session_event`. Every parameter is unchanged, and
+  `context_search` behaves as before.
+- **Net effect, measured with pi's estimator** (chars / 3.5; tool schema =
+  the `{ name, description, parameters }` object pi declares): declared
+  schemas 1,288 to 925, guidance section 1,147 to 122, against 126 for the
+  skill listing and 22 for the `codemode` line. About 1,240 tokens less per
+  request. `tests/prompt-cost.test.ts` keeps the declared schemas and the
+  skill description within budget.
+
 ### Fixed
 
 - **`session_recall` turn hits advertised an id `session_event` could not

@@ -382,15 +382,14 @@ export default function contextEngineExtension(pi: ExtensionAPI) {
 		name: "context_search",
 		label: "Context Search",
 		description:
-			"PREFERRED tool for ANY question about this project's code, structure, or behavior. " +
-			"Use INSTEAD OF read, grep, or find when exploring the codebase, locating functions, " +
-			"or answering 'how does X work / where is Y' questions. Returns the most relevant code " +
-			"chunks with confidence scores from a hybrid vector + BM25 index, so you don't pay " +
-			"tokens for files you don't need. Reserve read for opening a known path you intend to edit.",
+			"PREFERRED tool for ANY question about this project's code, structure or behavior: " +
+			"use INSTEAD OF read, grep or find when exploring or locating code. " +
+			"Returns the most relevant chunks with confidence scores (hybrid vector + BM25 index). " +
+			"Reserve read for a known path you intend to edit.",
 		promptSnippet: "Search the indexed codebase semantically (use instead of grep/read for exploration)",
 		promptGuidelines: [
 			"Use context_search before grep/read whenever you are exploring unfamiliar code or answering 'where/how' questions.",
-			"Call expand_chunk only when the compressed snippet is insufficient; it returns the full source.",
+			"expand_chunk and related_context run in codemode scripts: await tools.expand_chunk({ chunk_id }).",
 		],
 		parameters: Type.Object({
 			query: Type.String({ description: "Natural language or identifier query" }),
@@ -423,7 +422,7 @@ export default function contextEngineExtension(pi: ExtensionAPI) {
 				}
 				if (!eng.config.indexerAutoIndex) {
 					return text(
-						`Index for ${eng.projectName} is empty and indexer.auto_index is off — run /context-index (or call reindex) to build it.`,
+						`Index for ${eng.projectName} is empty and indexer.auto_index is off — run /context-index (or call reindex from a codemode script) to build it.`,
 					);
 				}
 				if (!lazyIndexStarted) {
@@ -449,10 +448,16 @@ export default function contextEngineExtension(pi: ExtensionAPI) {
 		},
 	});
 
+	// Codemode-only tools: registered and callable from scripts
+	// (`await tools.expand_chunk({ chunk_id })`), not declared to the model, so
+	// their schemas cost no prompt tokens. Each was called in at most two
+	// sessions in 30 days while every session paid for it. The slash commands
+	// (/context-index, /context-status) stay for the human.
 	pi.registerTool({
 		name: "expand_chunk",
 		label: "Expand Chunk",
 		description: "Get the full original source for a compressed search result.",
+		exposure: "codemode",
 		parameters: Type.Object({
 			chunk_id: Type.String({ description: "Chunk id from a context_search result" }),
 		}),
@@ -467,6 +472,7 @@ export default function contextEngineExtension(pi: ExtensionAPI) {
 		name: "related_context",
 		label: "Related Context",
 		description: "Find code related to a chunk via graph edges (imports, defines, modifies).",
+		exposure: "codemode",
 		parameters: Type.Object({
 			chunk_id: Type.String({ description: "Chunk id from a context_search result" }),
 		}),
@@ -481,10 +487,9 @@ export default function contextEngineExtension(pi: ExtensionAPI) {
 		name: "session_recall",
 		label: "Session Recall",
 		description:
-			"Recall past decisions, code-area notes, and turn summaries by topic. " +
-			"Returns compact hits across project history (FTS + semantic + JSON archive). " +
+			"Recall past decisions, code-area notes and turn summaries by topic, across project history. " +
 			"Decision hits carry provenance: `by=owner` = human-confirmed via /context-decide (owner intent); " +
-			"`by=agent` = model-authored (unverified: a lead to re-check, never owner authority).",
+			"`by=agent` = model-authored, a lead to re-check and never owner authority.",
 		parameters: Type.Object({
 			topic: Type.String({ description: "Topic to recall, e.g. 'auth strategy'" }),
 		}),
@@ -497,11 +502,10 @@ export default function contextEngineExtension(pi: ExtensionAPI) {
 		name: "session_timeline",
 		label: "Session Timeline",
 		description:
-			"List turn summaries for a session, oldest first. Each turn lists its captured tool calls as " +
-			"session_event(id=…) entry points. Layer 2 of progressive disclosure — " +
-			"drill into a session id returned by session_recall.",
+			"Turn summaries of a session, oldest first, each listing its captured tool calls as session_event(id=…) entry points. " +
+			"Layer 2 of recall: drill into a session_recall hit.",
 		parameters: Type.Object({
-			session_id: Type.String({ description: "Session id (from a session_recall hit)" }),
+			session_id: Type.String({ description: "From a session_recall hit" }),
 			limit: Type.Optional(Type.Integer({ description: "Max turns (default 20)", minimum: 1, maximum: 200 })),
 		}),
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
@@ -515,10 +519,10 @@ export default function contextEngineExtension(pi: ExtensionAPI) {
 		name: "session_event",
 		label: "Session Event",
 		description:
-			"Return the raw captured input/output for one tool event. Layer 3 of progressive " +
-			"disclosure — drill into an event id from session_timeline.",
+			"Raw captured input/output of one tool event listed under a turn. Layer 3 of recall: " +
+			"drill into an event id from session_timeline.",
 		parameters: Type.Object({
-			event_id: Type.Integer({ description: "Event id (from a session_timeline turn)" }),
+			event_id: Type.Integer({ description: "From a session_timeline turn" }),
 		}),
 		async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
 			const eventId = Number(params.event_id);
@@ -582,6 +586,7 @@ export default function contextEngineExtension(pi: ExtensionAPI) {
 		name: "index_status",
 		label: "Index Status",
 		description: "Check index health, chunk count, and token savings for this project.",
+		exposure: "codemode",
 		parameters: Type.Object({}),
 		async execute(_toolCallId, _params, _signal, _onUpdate, ctx) {
 			const status = await getEngine(ctx.cwd).statusText();
@@ -594,6 +599,7 @@ export default function contextEngineExtension(pi: ExtensionAPI) {
 		name: "reindex",
 		label: "Reindex",
 		description: "Re-index the project (incremental by default) or a single path.",
+		exposure: "codemode",
 		parameters: Type.Object({
 			path: Type.Optional(Type.String({ description: "Restrict to one file or subtree" })),
 			full: Type.Optional(Type.Boolean({ description: "Ignore the manifest and re-index everything" })),

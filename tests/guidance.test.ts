@@ -1,10 +1,13 @@
 import { describe, expect, it } from "vitest";
 import fs from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { estimateTextTokens } from "@earendil-works/pi-ai/utils/estimate";
 import {
 	applyContextSearchGuidance,
 	CONTEXT_SEARCH_GUIDELINES,
 	CONTEXT_SEARCH_SECTION_KEY,
+	CONTEXT_SEARCH_SKILL,
 	type GuidanceTarget,
 } from "../src/guidance.js";
 import { defaultConfig, loadConfig } from "../src/config.js";
@@ -13,6 +16,10 @@ import { makeTempDir, rmrf } from "./helpers.js";
 function target(selectedTools: string[]): GuidanceTarget {
 	return { selectedTools, sections: {} };
 }
+
+/** The bundled skill that carries the detailed guidance. */
+const skillFile = fileURLToPath(new URL(`../skills/${CONTEXT_SEARCH_SKILL}/SKILL.md`, import.meta.url));
+const skill = fs.readFileSync(skillFile, "utf-8");
 
 describe("applyContextSearchGuidance", () => {
 	it("injects the section while context_search is active", () => {
@@ -33,7 +40,15 @@ describe("applyContextSearchGuidance", () => {
 		expect(options.sections).toEqual({});
 	});
 
-	it("covers the semantics a user cannot infer from the tool description", () => {
+	it("points at the bundled skill and stays within the budget it costs on every request", () => {
+		// The section is paid on every request of every session that has
+		// context_search active: about 1,150 tokens before the detail moved into
+		// the skill. The ceiling keeps that saving real if someone adds a line.
+		expect(CONTEXT_SEARCH_GUIDELINES).toContain(`skill \`${CONTEXT_SEARCH_SKILL}\``);
+		expect(estimateTextTokens(CONTEXT_SEARCH_GUIDELINES)).toBeLessThanOrEqual(130);
+	});
+
+	it("keeps the semantics a user cannot infer from the tool description in the skill", () => {
 		// Each block exists because the package knows something the generic
 		// tool list does not say; if one disappears, users regress to bad
 		// queries or stale reads.
@@ -48,12 +63,13 @@ describe("applyContextSearchGuidance", () => {
 			"Index lifecycle",
 			"/context-index",
 		]) {
-			expect(CONTEXT_SEARCH_GUIDELINES).toContain(expected);
+			expect(skill).toContain(expected);
 		}
 	});
 
 	it("never mentions the retired auggie tool or its auggie-only parameter", () => {
 		expect(CONTEXT_SEARCH_GUIDELINES).not.toMatch(/auggie|codebase-retrieval|directory_path/);
+		expect(skill).not.toMatch(/auggie|codebase-retrieval|directory_path/);
 	});
 
 	it("injects deterministically (same text every run)", () => {

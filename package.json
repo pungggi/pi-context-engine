@@ -23,6 +23,7 @@
     "CHANGELOG.md",
     "src",
     "dist",
+    "skills",
     "docs",
     "README.md",
     "LICENSE"
@@ -43,6 +44,9 @@
   "pi": {
     "extensions": [
       "./src/extension.ts"
+    ],
+    "skills": [
+      "./skills/context-search"
     ]
   },
   "engines": {

@@ -2,7 +2,7 @@
 
 All notable changes to `pi-context-engine`. Versions are tag-driven: pushing `vX.Y.Z` triggers CI to publish with OIDC + provenance (see `docs/PUBLISHING.md`). Date format: YYYY-MM-DD.
 
-## Unreleased
+## 0.16.0 - 2026-12-20
 
 ### Changed
 
@@ -47,6 +47,20 @@ All notable changes to `pi-context-engine`. Versions are tag-driven: pushing `vX
 
 ### Fixed
 
+- **On Windows, every index run queued a redundant trailing reindex, and
+  `/context-index --reset` could be refused by another session's finished
+  run or undone by the startup timer (issue #60).** Three fixes:
+  - **Watcher:** listing a directory updates its NTFS last-access time, so
+    `fs.watch` reported a `change` for every folder an index run walks.
+    Directory `change` events are metadata only and are now dropped;
+    directory renames and unknown paths still kick a reindex.
+  - **Reset ownership:** the in-flight record belongs to the engine of its
+    run. A run can outlive its session, and one flag for all sessions let
+    the previous session's run refuse the next session's
+    `/context-index --reset`.
+  - **Reset order:** the reset now cancels the delayed startup index before
+    any refusal. The refusal used to return first, so the timer rebuilt the
+    index two seconds after its deletion was requested.
 - **`session_recall` turn hits advertised an id `session_event` could not
   answer, so layer 3 was unreachable.** A turn hit ended in
   `→ session_event(id=N)` with the `turn_summaries` row id, but

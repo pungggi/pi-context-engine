@@ -12,7 +12,7 @@ import YAML from "yaml";
 import { DEFAULT_CODE_MODEL, DEFAULT_PROSE_MODEL } from "./indexer/embedder.js";
 import { DEFAULT_CODE_RATIO } from "./indexer/model-resolver.js";
 
-export const PCE_HOME = path.join(os.homedir(), ".pi-context-engine");
+export const PCE_HOME = process.env.PCE_HOME ?? path.join(os.homedir(), ".pi-context-engine");
 export const DEFAULT_GLOBAL_PATH = path.join(PCE_HOME, "config.yaml");
 export const PROJECT_CONFIG_NAME = ".context-engine.yaml";
 /**

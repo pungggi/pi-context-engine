@@ -614,7 +614,7 @@ export class ContextEngine {
 				freedBytes += bytes;
 			} catch (err) {
 				// Locked file (another session?) — report instead of failing the reset.
-				errors.push(`${path.relative(this.storageBase, target) || path.basename(target)}: ${(err as Error).message.slice(0, 80)}`);
+				errors.push(`${path.relative(this.storageBase, target) || path.basename(target)}: ${(err instanceof Error ? err.message : String(err)).slice(0, 80)}`);
 			}
 		};
 		const graphDb = path.join(this.storageBase, "graph.db");

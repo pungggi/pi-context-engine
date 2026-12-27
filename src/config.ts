@@ -363,7 +363,7 @@ function readYaml(filePath: string): any {
 	try {
 		return YAML.parse(fs.readFileSync(filePath, "utf-8")) ?? {};
 	} catch (err) {
-		throw new Error(`failed to parse ${filePath}: ${(err as Error).message}`);
+		throw new Error(`failed to parse ${filePath}: ${err instanceof Error ? err.message : String(err)}`);
 	}
 }
 

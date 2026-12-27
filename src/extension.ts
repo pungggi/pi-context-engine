@@ -887,7 +887,7 @@ export default function contextEngineExtension(pi: ExtensionAPI) {
 				} catch (err) {
 					dashboard = null;
 					ctx.ui.notify(
-						`⚠ Dashboard failed to start: ${(err as Error).message}. ` +
+						`⚠ Dashboard failed to start: ${err instanceof Error ? err.message : String(err)}. ` +
 							`If dashboard.port is set, another process may be using it.`,
 						"warning",
 					);

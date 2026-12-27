@@ -75,7 +75,7 @@ export class DashboardServer {
 					// handle() is sync-only except for the async payload builders it
 					// routes through sendPayload; this is a last-resort guard.
 					sendJson(res, 500, { error: "internal error" });
-					options.log?.(`dashboard request failed: ${(err as Error).message}`, "warning");
+					options.log?.(`dashboard request failed: ${err instanceof Error ? err.message : String(err)}`, "warning");
 				}
 			});
 			server.on("clientError", (_err, socket) => {
@@ -161,7 +161,7 @@ export class DashboardServer {
 			})().catch((err: unknown) => {
 				if (!res.headersSent) sendJson(res, 500, { error: "internal error" });
 				else res.end();
-				options.log?.(`pi-sessions request failed: ${(err as Error).message}`, "warning");
+				options.log?.(`pi-sessions request failed: ${err instanceof Error ? err.message : String(err)}`, "warning");
 			});
 			return;
 		}
@@ -218,7 +218,7 @@ export class DashboardServer {
 		})().catch((err: unknown) => {
 			if (!res.headersSent) sendJson(res, 500, { error: "internal error" });
 			else res.end();
-			options.log?.(`dashboard request failed: ${(err as Error).message}`, "warning");
+			options.log?.(`dashboard request failed: ${err instanceof Error ? err.message : String(err)}`, "warning");
 		});
 	}
 }

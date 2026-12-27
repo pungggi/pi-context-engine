@@ -224,7 +224,7 @@ export async function drainOne(deps: CompressionDeps): Promise<boolean> {
 	} catch (err) {
 		memory.db
 			.prepare("UPDATE pending_compressions SET attempts = attempts + 1, last_error = ? WHERE id = ?")
-			.run(String((err as Error).message).slice(0, 500), row.id);
+			.run((err instanceof Error ? err.message : String(err)).slice(0, 500), row.id);
 	}
 	return true;
 }

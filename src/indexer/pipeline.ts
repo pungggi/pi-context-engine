@@ -1549,7 +1549,7 @@ async function runIndexingLocked(
 					log?.(`  [git] ${git.chunks.length} commit(s) indexed`);
 				}
 			} catch (err) {
-				result.errors.push(`git history indexing failed: ${(err as Error).message}`);
+				result.errors.push(`git history indexing failed: ${err instanceof Error ? err.message : String(err)}`);
 			}
 		}
 

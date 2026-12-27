@@ -19,7 +19,7 @@ import {
 	type ResolvedLocalModel,
 } from "./indexer/model-resolver.js";
 import { Manifest } from "./indexer/manifest.js";
-import { HybridRetriever } from "./retrieval/retriever.js";
+import { HybridRetriever, RRF_K } from "./retrieval/retriever.js";
 import { LocalReranker } from "./retrieval/reranker.js";
 import { assessQuery, type QueryAssessment } from "./retrieval/confidence.js";
 import { QueryParser } from "./retrieval/query-parser.js";
@@ -33,9 +33,8 @@ import { AutomaticIndexFileLimitError, collectProjectRelPaths, runIndexing, with
 import { runIndexingOffloaded } from "./indexer/offload.js";
 import { acquireIndexLock, readIndexLockState } from "./indexer/index-lock.js";
 import { getModelPricing } from "./pricing.js";
-import type { Chunk } from "./types.js";
+import { CHARS_PER_TOKEN, type Chunk } from "./types.js";
 
-const CHARS_PER_TOKEN = 4;
 const JSON_CHARS_PER_TOKEN = 6;
 const MAX_QUERY_CHARS = 10_000;
 const MAX_TOP_K = 100;
@@ -43,7 +42,6 @@ const SESSION_RECALL_WINDOW = 50;
 const SESSION_RECALL_MIN_SIM = 0.55;
 const FTS_RECALL_LIMIT = 100;
 const VEC_RECALL_K = 30;
-const RRF_K = 60;
 const TLDR_TOP_N = 10;
 const RECALL_DISPLAY_CAP_DEFAULT = 7;
 const EVENT_PAYLOAD_READ_CAP = 4_000;

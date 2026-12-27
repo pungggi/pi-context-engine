@@ -13,7 +13,7 @@ import { elaborateQuery, QueryParser, type ParsedQuery } from "./query-parser.js
 import type { RerankerLike } from "./reranker.js";
 
 const DEPRIORITISED_PATHS = ["tests/", "test_", "docs/", "spec", "plan"];
-const RRF_K = 60;
+export const RRF_K = 60;
 const CONFIDENCE_WEIGHT = 0.5;
 const MAX_CHUNKS_PER_FILE = 3;
 const FTS_BOOST_CODE_LOOKUP = 1.5;

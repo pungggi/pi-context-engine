@@ -41,6 +41,9 @@ export interface Chunk {
 	compressedContent: string | null;
 }
 
+/** chars/token heuristic for general prose/JSON estimates. */
+export const CHARS_PER_TOKEN = 4;
+
 /** chars/token heuristic used by upstream for code-shaped text. */
 export const CHARS_PER_TOKEN_CODE = 3.3;
 

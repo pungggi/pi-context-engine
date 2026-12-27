@@ -5,6 +5,8 @@
  * transformed. Same input + level always yields the same output.
  */
 
+import { CHARS_PER_TOKEN } from "../types.js";
+
 export type GrammarLevel = "lite" | "full" | "ultra";
 
 /** Single source of truth for the storage level (upstream uses "lite"). */
@@ -241,8 +243,8 @@ export function compress(text: string, level: GrammarLevel = "full"): string {
 
 export function compressWithCounts(text: string, level: GrammarLevel = "full"): { text: string; rawTokens: number; compressedTokens: number } {
 	const out = compress(text, level);
-	const rawTokens = text ? Math.max(1, Math.floor(text.length / 4)) : 0;
-	const compressedTokens = out ? Math.max(1, Math.floor(out.length / 4)) : 0;
+	const rawTokens = text ? Math.max(1, Math.floor(text.length / CHARS_PER_TOKEN)) : 0;
+	const compressedTokens = out ? Math.max(1, Math.floor(out.length / CHARS_PER_TOKEN)) : 0;
 	return { text: out, rawTokens, compressedTokens };
 }
 

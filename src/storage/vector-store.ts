@@ -30,7 +30,7 @@ import { parseContextHeaderUnit } from "../indexer/context-header.js";
 import { DEFAULT_VEC_TABLE, partitionTableName } from "../indexer/model-resolver.js";
 import type { Chunk, ChunkType } from "../types.js";
 
-const MAX_CONTENT_CHARS = 5_000;
+export const MAX_CONTENT_CHARS = 5_000;
 /** Prefix of every non-default partition table (DEFAULT_VEC_TABLE is `chunks_vec`). */
 export const PARTITION_TABLE_PREFIX = "chunks_vec_p_";
 

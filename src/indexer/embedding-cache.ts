@@ -6,6 +6,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { immediateTransaction, openDatabase, type SqliteHandle } from "../sqlite.js";
 import { batchedParams, sha256Hex } from "../utils.js";
+import { serializeVec } from "../storage/vector-store.js";
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS embedding_cache (
@@ -16,10 +17,6 @@ CREATE TABLE IF NOT EXISTS embedding_cache (
 `;
 
 type Sqlite = SqliteHandle;
-
-function pack(vec: readonly number[]): Buffer {
-	return Buffer.from(Float32Array.from(vec).buffer);
-}
 
 function unpack(blob: Buffer, dim: number): number[] {
 	return Array.from(new Float32Array(blob.buffer, blob.byteOffset, dim));
@@ -58,7 +55,7 @@ export class EmbeddingCache {
 	put(contentHash: string, embedding: readonly number[]): void {
 		this.db
 			.prepare("INSERT OR REPLACE INTO embedding_cache (content_hash, dim, embedding) VALUES (?, ?, ?)")
-			.run(contentHash, embedding.length, pack(embedding));
+			.run(contentHash, embedding.length, serializeVec(embedding));
 	}
 
 	putBatch(items: { hash: string; embedding: number[] }[]): void {
@@ -67,7 +64,7 @@ export class EmbeddingCache {
 		);
 		const run = immediateTransaction(this.db, () => {
 			for (const { hash, embedding } of items) {
-				stmt.run(hash, embedding.length, pack(embedding));
+				stmt.run(hash, embedding.length, serializeVec(embedding));
 			}
 		});
 		run();

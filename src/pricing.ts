@@ -136,11 +136,6 @@ export async function getModelPricing(fetchLivePricing = true): Promise<Record<s
 	return result;
 }
 
-export function listAvailableModels(): string[] {
-	const result = { ...STATIC_PRICING, ...(loadCache() ?? {}) };
-	return Object.keys(result).sort();
-}
-
 export async function resolvePricing(
 	config: Config,
 	fetchLivePricing = true,

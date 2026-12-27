@@ -97,10 +97,6 @@ export function humaniseRelativeTime(epochSeconds: number | null | undefined): s
 	return `${Math.floor(delta / (365 * 86400))}y ago`;
 }
 
-export function utcNowStamp(): string {
-	return new Date().toISOString().replace("T", " ").replace(/\.\d+Z$/, "").trim();
-}
-
 export function epochSeconds(): number {
 	return Math.floor(Date.now() / 1000);
 }

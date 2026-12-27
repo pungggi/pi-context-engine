@@ -2,7 +2,7 @@
  * Hybrid retrieval — vector + BM25 via Reciprocal Rank Fusion with confidence
  * blending and graph expansion. Port of upstream `retrieval/retriever.py` (MIT).
  */
-import type { Chunk } from "../types.js";
+import { CHARS_PER_TOKEN_CODE, chunkTokenCount, type Chunk } from "../types.js";
 import type { LocalBackend } from "../storage/local-backend.js";
 import type { Embedder } from "../indexer/embedder.js";
 import { DEFAULT_VEC_TABLE } from "../indexer/model-resolver.js";
@@ -497,12 +497,12 @@ export class HybridRetriever {
 		const packed: Chunk[] = [];
 		let budget = maxTokens;
 		for (const chunk of ranked) {
-			const tokens = chunkTokenCountFor(chunk);
+			const tokens = chunkTokenCount(chunk);
 			if (tokens <= budget) {
 				packed.push(chunk);
 				budget -= tokens;
 			} else if (chunk.compressedContent) {
-				const compressedTokens = Math.max(1, Math.floor(chunk.compressedContent.length / 3.3));
+				const compressedTokens = Math.max(1, Math.floor(chunk.compressedContent.length / CHARS_PER_TOKEN_CODE));
 				if (compressedTokens <= budget) {
 					packed.push(chunk);
 					budget -= compressedTokens;
@@ -547,11 +547,6 @@ export class HybridRetriever {
 			return []; // expansion is best-effort
 		}
 	}
-}
-
-function chunkTokenCountFor(chunk: Chunk): number {
-	const text = chunk.compressedContent || chunk.content;
-	return Math.max(1, Math.floor(text.length / 3.3));
 }
 
 function applyPathPenalty(filePath: string, score: number): number {

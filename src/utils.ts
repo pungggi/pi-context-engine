@@ -101,6 +101,13 @@ export function epochSeconds(): number {
 	return Math.floor(Date.now() / 1000);
 }
 
+/** Count non-whitespace characters in `text`. */
+export function nonWsLength(text: string): number {
+	let n = 0;
+	for (const ch of text) if (!/\s/.test(ch)) n++;
+	return n;
+}
+
 /**
  * Cooperative macrotask yield for long-running indexing work. ONNX
  * inference, tokenization and tree-sitter parsing all run on the main

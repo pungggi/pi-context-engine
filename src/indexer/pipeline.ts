@@ -139,6 +139,10 @@ export interface IndexCallbacks {
 	phase?: (msg: string) => void;
 }
 
+function toPosixRelative(from: string, to: string): string {
+	return path.relative(from, to).replace(/\\/g, "/");
+}
+
 function resolveWithin(projectDir: string, target: string): string {
 	const resolved = path.resolve(projectDir, target);
 	const rel = path.relative(path.resolve(projectDir), resolved);
@@ -227,7 +231,7 @@ function* iterProjectFiles(
 			}
 			if (seen.has(resolved)) continue;
 			seen.add(resolved);
-			const rel = path.relative(relRoot, full).replace(/\\/g, "/");
+			const rel = toPosixRelative(relRoot, full);
 			if (opts.cceignorePatterns.length > 0 && matchesAny(rel, entry.isDirectory(), opts.cceignorePatterns)) {
 				continue;
 			}
@@ -258,7 +262,7 @@ export async function collectProjectRelPaths(projectDir: string, config: Config)
 			cceignorePatterns: loadIgnorePatterns(projectDir),
 		}),
 	);
-	return files.map((f) => path.relative(projectDir, f).replace(/\\/g, "/"));
+	return files.map((f) => toPosixRelative(projectDir, f));
 }
 
 /**
@@ -690,7 +694,7 @@ async function runIndexingLocked(
 	if (targetPath) {
 		const target = resolveWithin(projectDir, targetPath);
 		if (fs.existsSync(target) && fs.statSync(target).isFile()) {
-			const rel = path.relative(projectDir, target).replace(/\\/g, "/");
+			const rel = toPosixRelative(projectDir, target);
 			if (SKIP_EXTENSIONS.has(path.extname(target).toLowerCase())) {
 				purgeIndexed([rel]);
 				fileList = [];
@@ -717,7 +721,7 @@ async function runIndexingLocked(
 			// enforces while descending — every segment vs `indexer.ignore`
 			// (e.g. `dist/nested` is rejected because `dist` is), plus
 			// `.cceignore` dir rules for the target and its ancestors.
-			const rel = path.relative(projectDir, target).replace(/\\/g, "/");
+			const rel = toPosixRelative(projectDir, target);
 			const excluded = targetExcluded(rel, {
 				isDir: true,
 				ignoreSet,
@@ -740,13 +744,13 @@ async function runIndexingLocked(
 			// entries under this subtree the walk no longer yields: newly
 			// excluded files, secret files, and deleted files (upstream
 			// #127/#165b). Scoped to the target so siblings are untouched.
-			const yielded = new Set(fileList.map((f) => path.relative(projectDir, f).replace(/\\/g, "/")));
+			const yielded = new Set(fileList.map((f) => toPosixRelative(projectDir, f)));
 			const underScope = (p: string): boolean => (rel === "" ? true : p === rel || p.startsWith(`${rel}/`));
 			purgeIndexed(Object.keys(manifest.fileEntries).filter((p) => underScope(p) && !yielded.has(p)));
 		} else {
 			// Target vanished between runs (deleted file, or a branch switch removed it):
 // prune instead of erroring out.
-			const rel = path.relative(projectDir, target).replace(/\\/g, "/");
+			const rel = toPosixRelative(projectDir, target);
 			if (manifest.getHash(rel) !== undefined) {
 				backend.deleteByFiles([rel]);
 				manifest.remove(rel);
@@ -784,7 +788,7 @@ async function runIndexingLocked(
 	let profile: ProjectProfile | null = manifest.embeddingProfile;
 	if (targetPath === null && fileList.length > 0) {
 		profile = computeProjectProfile(
-			fileList.map((f) => path.relative(projectDir, f).replace(/\\/g, "/")),
+			fileList.map((f) => toPosixRelative(projectDir, f)),
 			config.embeddingCodeRatio,
 		);
 		manifest.embeddingProfile = profile;
@@ -797,7 +801,7 @@ async function runIndexingLocked(
 	// R7: every rel path this run touches (changed or not) plus everything
 	// already indexed forms the resolution universe for import specifiers.
 	const knownFiles = new Set<string>(Object.keys(manifest.fileEntries));
-	for (const f of fileList) knownFiles.add(path.relative(projectDir, f).replace(/\\/g, "/"));
+	for (const f of fileList) knownFiles.add(toPosixRelative(projectDir, f));
 	// R7: cross-file call-graph state, filled during the batch loop, emitted
 	// as chunk-to-chunk `calls` edges after ALL batches (so early files can
 	// call symbols defined in late ones — order-independent).
@@ -1029,7 +1033,7 @@ async function runIndexingLocked(
 
 			for (const filePath of batchPaths) {
 				await yieldToEventLoop();
-				const relPath = path.relative(projectDir, filePath).replace(/\\/g, "/");
+				const relPath = toPosixRelative(projectDir, filePath);
 				currentRelPaths.add(relPath);
 				let content = safeRead(filePath);
 				if (content === null) {

@@ -19,6 +19,7 @@
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { atomicWriteText } from "../utils.js";
 
 export const BUILD_STAMP_FILE = "build-stamp.json";
 
@@ -92,6 +93,6 @@ export function writeBuildStamp(input: { distDir: string; srcDir: string; versio
 	const srcHash = sourceTreeHash(input.srcDir);
 	if (srcHash === null) throw new Error(`no sources to stamp at ${input.srcDir}`);
 	const stamp: BuildStamp = { schema: 1, srcHash, version: input.version, builtAt: new Date().toISOString() };
-	fs.writeFileSync(path.join(input.distDir, BUILD_STAMP_FILE), `${JSON.stringify(stamp, null, 2)}\n`, "utf-8");
+	atomicWriteText(path.join(input.distDir, BUILD_STAMP_FILE), `${JSON.stringify(stamp, null, 2)}\n`);
 	return stamp;
 }

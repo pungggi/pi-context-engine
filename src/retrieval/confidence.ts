@@ -3,6 +3,7 @@
  * Weighted sum: vector similarity 0.5, keyword/file-hint 0.4, recency 0.1.
  */
 import type { Chunk } from "../types.js";
+import { epochSecondsFloat } from "../utils.js";
 import type { ParsedQuery } from "./query-parser.js";
 import type { QuerySignals } from "./retriever.js";
 
@@ -24,7 +25,7 @@ export class ConfidenceScorer {
 	private recencyScore(chunk: Chunk): number {
 		const modifiedTs = chunk.metadata["modified_ts"];
 		if (typeof modifiedTs !== "number") return 0.5;
-		const ageSeconds = Date.now() / 1000 - modifiedTs;
+		const ageSeconds = epochSecondsFloat() - modifiedTs;
 		if (ageSeconds <= 0) return 1;
 		return Math.pow(0.5, ageSeconds / RECENCY_HALF_LIFE);
 	}

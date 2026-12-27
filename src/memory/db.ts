@@ -9,7 +9,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { immediateTransaction, openDatabase, type SqliteHandle } from "../sqlite.js";
-import { batchedParams, epochSeconds } from "../utils.js";
+import { atomicWriteText, batchedParams, epochSeconds } from "../utils.js";
 import { redactPii } from "../indexer/secrets.js";
 import { serializeVec } from "../storage/vector-store.js";
 import type { Embedder } from "../indexer/embedder.js";
@@ -815,9 +815,8 @@ CREATE VIRTUAL TABLE IF NOT EXISTS turn_summaries_vec USING vec0(embedding float
 		if (archive && Object.keys(archived).length > 0) {
 			try {
 				const archiveDir = path.join(opts.storageBase, "archives");
-				fs.mkdirSync(archiveDir, { recursive: true });
 				const ts = new Date().toISOString().replace(/[-:]/g, "").replace(/\.\d+Z$/, "Z");
-				fs.writeFileSync(path.join(archiveDir, `pruned-${ts}.json`), JSON.stringify(archived, null, 2));
+				atomicWriteText(path.join(archiveDir, `pruned-${ts}.json`), JSON.stringify(archived, null, 2));
 			} catch {
 				// rows already deleted; archive is best-effort
 			}

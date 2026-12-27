@@ -225,7 +225,6 @@ export function defaultConfig(): Config {
 	};
 }
 
-/* eslint-disable @typescript-eslint/no-explicit-any */
 const MAPPING: Record<string, keyof Config> = {
 	"compression.level": "compressionLevel",
 	"compression.model": "compressionModel",
@@ -267,6 +266,7 @@ const MAPPING: Record<string, keyof Config> = {
 	"pricing.output": "pricingOutput",
 };
 
+/* eslint-disable @typescript-eslint/no-explicit-any */
 function deepMerge(base: any, override: any): any {
 	const result = { ...base };
 	for (const key of Object.keys(override ?? {})) {
@@ -366,6 +366,7 @@ function readYaml(filePath: string): any {
 		throw new Error(`failed to parse ${filePath}: ${err instanceof Error ? err.message : String(err)}`);
 	}
 }
+/* eslint-enable @typescript-eslint/no-explicit-any */
 
 /**
  * Defaults ← global file ← each project file in order. A later layer overrides

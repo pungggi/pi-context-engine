@@ -4,9 +4,8 @@
  */
 import fs from "node:fs";
 import path from "node:path";
-import { createHash } from "node:crypto";
 import { immediateTransaction, openDatabase, type SqliteHandle } from "../sqlite.js";
-import { batchedParams } from "../utils.js";
+import { batchedParams, sha256Hex } from "../utils.js";
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS embedding_cache (
@@ -41,7 +40,7 @@ export class EmbeddingCache {
 
 	contentHash(text: string): string {
 		// matches Embedder.contentHash so pipeline and embedder agree on keys
-		return createHash("sha256").update(`${this.modelSalt}:${text}`, "utf-8").digest("hex");
+		return sha256Hex(`${this.modelSalt}:${text}`);
 	}
 
 	get(contentHash: string): number[] | null {

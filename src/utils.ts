@@ -63,7 +63,7 @@ export function atomicWriteText(filePath: string, data: string): void {
 /** Stable per-directory slug: `<sanitised-basename>-<6hex>`. */
 export function projectSlug(projectDir: string): string {
 	const resolved = path.resolve(projectDir);
-	const h = createHash("sha256").update(resolved).digest("hex").slice(0, 6);
+	const h = sha256Hex(resolved).slice(0, 6);
 	const safe =
 		Array.from(path.basename(resolved))
 			.map((c) => (/^[a-zA-Z0-9_-]$/.test(c) ? c : "-"))

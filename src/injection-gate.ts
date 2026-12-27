@@ -18,12 +18,12 @@
  * Kept free of pi imports so it tests without the host runtime (same rule as
  * bootstrap-reinject.ts).
  */
-import { createHash } from "node:crypto";
+import { sha256Hex } from "./utils.js";
 
 /** Short stable digest of an injected block (sha256, first 16 hex chars —
  * collision-free for human-scale text, cheap to compare inline). */
 export function contentDigest(text: string): string {
-	return createHash("sha256").update(text, "utf8").digest("hex").slice(0, 16);
+	return sha256Hex(text).slice(0, 16);
 }
 
 export interface DigestGate {

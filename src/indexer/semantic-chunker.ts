@@ -15,9 +15,9 @@
  * Small groups merge into the closer neighbour — the R12 lesson (trivia tiling
  * dilutes fixed-size result sets) means we never emit a trail of tiny chunks.
  */
-import { createHash } from "node:crypto";
 import type { Chunk } from "../types.js";
 import { makeChunk } from "../types.js";
+import { sha256Hex } from "../utils.js";
 
 /** Breakpoint percentile over the file's own consecutive-unit distances. */
 export const SEMANTIC_BREAK_PERCENTILE = 0.75;
@@ -268,10 +268,7 @@ export async function chunkSemanticProse(
 	for (const g of groups) {
 		const content = lines.slice(g.startLine - 1, g.endLine).join("\n");
 		if (content.trim().length === 0) continue;
-		const id = createHash("sha256")
-			.update(`${filePath}:sem:${g.startLine}:${g.endLine}:${content.slice(0, 100)}`)
-			.digest("hex")
-			.slice(0, 16);
+		const id = sha256Hex(`${filePath}:sem:${g.startLine}:${g.endLine}:${content.slice(0, 100)}`).slice(0, 16);
 		chunks.push(
 			makeChunk({
 				id,

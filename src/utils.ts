@@ -63,7 +63,7 @@ export function atomicWriteText(filePath: string, data: string): void {
 /** Stable per-directory slug: `<sanitised-basename>-<6hex>`. */
 export function projectSlug(projectDir: string): string {
 	const resolved = path.resolve(projectDir);
-	const h = createHash("sha256").update(resolved).digest("hex").slice(0, 6);
+	const h = sha256Hex(resolved).slice(0, 6);
 	const safe =
 		Array.from(path.basename(resolved))
 			.map((c) => (/^[a-zA-Z0-9_-]$/.test(c) ? c : "-"))
@@ -97,12 +97,15 @@ export function humaniseRelativeTime(epochSeconds: number | null | undefined): s
 	return `${Math.floor(delta / (365 * 86400))}y ago`;
 }
 
-export function utcNowStamp(): string {
-	return new Date().toISOString().replace("T", " ").replace(/\.\d+Z$/, "").trim();
-}
-
 export function epochSeconds(): number {
 	return Math.floor(Date.now() / 1000);
+}
+
+/** Count non-whitespace characters in `text`. */
+export function nonWsLength(text: string): number {
+	let n = 0;
+	for (const ch of text) if (!/\s/.test(ch)) n++;
+	return n;
 }
 
 /**

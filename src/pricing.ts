@@ -7,6 +7,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { PCE_HOME } from "./config.js";
 import type { Config } from "./config.js";
+import { atomicWriteText, epochSeconds, epochSecondsFloat } from "./utils.js";
 
 export interface ModelPricing {
 	input: number; // $/1M input tokens
@@ -96,7 +97,7 @@ function loadCache(): Record<string, ModelPricing> | null {
 			ts?: number;
 			pricing?: Record<string, ModelPricing>;
 		};
-		if (Date.now() / 1000 - (data.ts ?? 0) >= CACHE_TTL_SECONDS) return null;
+		if (epochSecondsFloat() - (data.ts ?? 0) >= CACHE_TTL_SECONDS) return null;
 		return data.pricing ?? null;
 	} catch {
 		return null;
@@ -105,8 +106,7 @@ function loadCache(): Record<string, ModelPricing> | null {
 
 function saveCache(pricing: Record<string, ModelPricing>): void {
 	try {
-		fs.mkdirSync(path.dirname(CACHE_PATH), { recursive: true });
-		fs.writeFileSync(CACHE_PATH, JSON.stringify({ ts: Math.floor(Date.now() / 1000), pricing }), "utf-8");
+		atomicWriteText(CACHE_PATH, JSON.stringify({ ts: epochSeconds(), pricing }));
 	} catch {
 		// cache is best-effort
 	}
@@ -134,11 +134,6 @@ export async function getModelPricing(fetchLivePricing = true): Promise<Record<s
 		}
 	}
 	return result;
-}
-
-export function listAvailableModels(): string[] {
-	const result = { ...STATIC_PRICING, ...(loadCache() ?? {}) };
-	return Object.keys(result).sort();
 }
 
 export async function resolvePricing(

@@ -27,12 +27,6 @@ export type EdgeType = "calls" | "imports" | "defines" | "modifies" | "discussed
 
 export type ConfidenceLevel = "high" | "medium" | "low";
 
-export function confidenceLevelFromScore(score: number): ConfidenceLevel {
-	if (score > 0.8) return "high";
-	if (score >= 0.5) return "medium";
-	return "low";
-}
-
 export interface Chunk {
 	id: string;
 	content: string;
@@ -46,6 +40,9 @@ export interface Chunk {
 	confidenceScore: number;
 	compressedContent: string | null;
 }
+
+/** chars/token heuristic for general prose/JSON estimates. */
+export const CHARS_PER_TOKEN = 4;
 
 /** chars/token heuristic used by upstream for code-shaped text. */
 export const CHARS_PER_TOKEN_CODE = 3.3;
@@ -68,14 +65,6 @@ export interface GraphEdge {
 	targetId: string;
 	edgeType: EdgeType;
 	properties: Record<string, unknown>;
-}
-
-export interface RetrievalResult {
-	chunks: Chunk[];
-	graphNodes: GraphNode[];
-	graphEdges: GraphEdge[];
-	query: string;
-	confidenceScores: Record<string, number>;
 }
 
 export function makeChunk(partial: Partial<Chunk> & Pick<Chunk, "id" | "content" | "chunkType" | "filePath" | "startLine" | "endLine" | "language">): Chunk {

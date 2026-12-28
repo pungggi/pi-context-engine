@@ -9,7 +9,7 @@ import { createRequire } from "node:module";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { sha256Hex } from "../utils.js";
+import { nonWsLength, sha256Hex } from "../utils.js";
 import { makeChunk, type Chunk, type ChunkType } from "../types.js";
 
 // web-tree-sitter is CJS; loaded through require so the same code path works
@@ -729,12 +729,6 @@ function dedupeSpans(chunks: Chunk[]): Chunk[] {
 }
 
 // ── R12: ast-density helpers ─────────────────────────────────────────────────
-
-function nonWsLength(text: string): number {
-	let n = 0;
-	for (const ch of text) if (!/\s/.test(ch)) n++;
-	return n;
-}
 
 function offsetToLine(source: string, offset: number): number {
 	let line = 1;

@@ -58,7 +58,7 @@ describe("chunker web-tree-sitter loading", () => {
 				return Reflect.deleteProperty(target, prop);
 			},
 		};
-		const ModuleCtor = require("module") as unknown as { _cache: Record<string, unknown> };
+		const ModuleCtor = require("node:module") as unknown as { _cache: Record<string, unknown> };
 		const realCache = ModuleCtor._cache;
 		const spyCache = new Proxy(realCache, handler);
 		Object.defineProperty(ModuleCtor, "_cache", { value: spyCache, configurable: true });
@@ -91,7 +91,7 @@ describe("chunker web-tree-sitter loading", () => {
 		// (=== require.cache) for a Proxy that re-plants the empty-exports entry
 		// every time it is deleted, so getParser()'s re-require is poisoned too
 		// and it falls through to the fingerprint + cachedParserError path.
-		const ModuleCtor = require("module") as unknown as {
+		const ModuleCtor = require("node:module") as unknown as {
 			_cache: Record<string, unknown>;
 		};
 		const realCache = ModuleCtor._cache;
@@ -141,7 +141,7 @@ describe("chunker web-tree-sitter loading", () => {
 		// must limit full resolve cycles (delete → re-require → diagnostics) to
 		// PARSER_RESOLVE_RETRY_LIMIT, after which getParser() throws the CACHED
 		// error cheaply instead of re-running the cycle every tick.
-		const ModuleCtor = require("module") as unknown as { _cache: Record<string, unknown> };
+		const ModuleCtor = require("node:module") as unknown as { _cache: Record<string, unknown> };
 		const realCache = ModuleCtor._cache;
 		let fullCycles = 0;
 		const poisonEntry = (): NodeModule =>

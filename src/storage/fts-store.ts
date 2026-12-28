@@ -7,7 +7,7 @@ import { immediateTransaction, openDatabase, type SqliteHandle } from "../sqlite
 import { batchedParams } from "../utils.js";
 import type { Chunk } from "../types.js";
 
-const MAX_CONTENT_CHARS = 5_000;
+import { MAX_CONTENT_CHARS } from "./vector-store.js";
 
 /**
  * BM25 column weights (table order: id, content, file_path, language,

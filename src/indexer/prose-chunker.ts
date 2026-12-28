@@ -24,7 +24,7 @@
  *   non-module chunks at serve time, so boundary overlap would silently never
  *   be served. Cuts land at paragraph boundaries instead.
  */
-import { sha256Hex } from "../utils.js";
+import { nonWsLength, sha256Hex } from "../utils.js";
 import { makeChunk, type Chunk } from "../types.js";
 
 /** Outline-parent budget, mirroring MODULE_CHUNK_BUDGET_CHARS in chunker.ts. */
@@ -58,12 +58,6 @@ interface Heading {
 	level: number;
 	text: string;
 	line: number;
-}
-
-function nonWsLength(text: string): number {
-	let n = 0;
-	for (const ch of text) if (!/\s/.test(ch)) n++;
-	return n;
 }
 
 function headingText(raw: string | undefined): string {

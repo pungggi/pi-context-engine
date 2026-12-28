@@ -9,8 +9,9 @@
 import fs from "node:fs";
 import path from "node:path";
 import { immediateTransaction, openDatabase, type SqliteHandle } from "../sqlite.js";
-import { batchedParams, epochSeconds } from "../utils.js";
+import { atomicWriteText, batchedParams, epochSeconds } from "../utils.js";
 import { redactPii } from "../indexer/secrets.js";
+import { serializeVec } from "../storage/vector-store.js";
 import type { Embedder } from "../indexer/embedder.js";
 
 export const CURRENT_VERSION = 4;
@@ -398,7 +399,7 @@ CREATE VIRTUAL TABLE IF NOT EXISTS turn_summaries_vec USING vec0(embedding float
 			const del = this.db.prepare(`DELETE FROM ${table} WHERE rowid IN (SELECT rowid FROM ${table} WHERE rowid = ?)`);
 			del.run(BigInt(rowid));
 			const ins = this.db.prepare(`INSERT INTO ${table}(rowid, embedding) SELECT ?, ?`);
-			ins.run(BigInt(rowid), Buffer.from(Float32Array.from(vec).buffer));
+			ins.run(BigInt(rowid), serializeVec(vec));
 		} catch {
 			// dim mismatch etc — row stays semantically unsearchable until backfill
 		}
@@ -533,7 +534,7 @@ CREATE VIRTUAL TABLE IF NOT EXISTS turn_summaries_vec USING vec0(embedding float
 		try {
 			const rows = this.db
 				.prepare(`SELECT rowid, distance FROM ${table} WHERE embedding MATCH ? AND k = ? ORDER BY distance`)
-				.all(Buffer.from(Float32Array.from(vec).buffer), k) as { rowid: number; distance: number }[];
+				.all(serializeVec(vec), k) as { rowid: number; distance: number }[];
 			return rows.filter((r) => r.distance <= maxDistance).map((r) => Number(r.rowid));
 		} catch {
 			return [];
@@ -814,9 +815,8 @@ CREATE VIRTUAL TABLE IF NOT EXISTS turn_summaries_vec USING vec0(embedding float
 		if (archive && Object.keys(archived).length > 0) {
 			try {
 				const archiveDir = path.join(opts.storageBase, "archives");
-				fs.mkdirSync(archiveDir, { recursive: true });
 				const ts = new Date().toISOString().replace(/[-:]/g, "").replace(/\.\d+Z$/, "Z");
-				fs.writeFileSync(path.join(archiveDir, `pruned-${ts}.json`), JSON.stringify(archived, null, 2));
+				atomicWriteText(path.join(archiveDir, `pruned-${ts}.json`), JSON.stringify(archived, null, 2));
 			} catch {
 				// rows already deleted; archive is best-effort
 			}

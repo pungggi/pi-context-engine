@@ -4,6 +4,7 @@
  * compress, with auto decision extraction and savings accounting.
  */
 import { epochSeconds } from "../utils.js";
+import { CHARS_PER_TOKEN } from "../types.js";
 import { extractDecisions } from "./decision-extractor.js";
 import { extractiveSummary, truncationSummary } from "./extractive.js";
 import { compressWithCounts, DEFAULT_LEVEL } from "./grammar.js";
@@ -17,7 +18,7 @@ const TOOL_INPUT_CHAR_CAP = 4000;
 const MAX_ATTEMPTS = 5;
 
 function approxTokens(text: string): number {
-	return text ? Math.max(1, Math.floor(text.length / 4)) : 0;
+	return text ? Math.max(1, Math.floor(text.length / CHARS_PER_TOKEN)) : 0;
 }
 
 export interface CompressionDeps {
@@ -224,7 +225,7 @@ export async function drainOne(deps: CompressionDeps): Promise<boolean> {
 	} catch (err) {
 		memory.db
 			.prepare("UPDATE pending_compressions SET attempts = attempts + 1, last_error = ? WHERE id = ?")
-			.run(String((err as Error).message).slice(0, 500), row.id);
+			.run((err instanceof Error ? err.message : String(err)).slice(0, 500), row.id);
 	}
 	return true;
 }

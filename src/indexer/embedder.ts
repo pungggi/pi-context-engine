@@ -242,7 +242,7 @@ export class OllamaBackend implements EmbeddingBackend {
 		try {
 			tagsResp = await fetch(`${this.baseUrl}/api/tags`, { signal: AbortSignal.timeout(1500) });
 		} catch (err) {
-			throw new Error(`Ollama not reachable at ${this.baseUrl}: ${(err as Error).message}`);
+			throw new Error(`Ollama not reachable at ${this.baseUrl}: ${err instanceof Error ? err.message : String(err)}`);
 		}
 		if (!tagsResp.ok) throw new Error(`Ollama at ${this.baseUrl} returned HTTP ${tagsResp.status} for /api/tags`);
 		const tags = (await tagsResp.json()) as { models?: { name: string }[] };
@@ -282,7 +282,7 @@ export class OllamaBackend implements EmbeddingBackend {
 			if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
 			embeddings = ((await resp.json()) as { embeddings: number[][] }).embeddings;
 		} catch (err) {
-			if ((err as Error).message.includes("400")) {
+			if ((err instanceof Error ? err.message : String(err)).includes("400")) {
 				// Batch failed (one text still too large) — one-at-a-time with halving retry.
 				embeddings = [];
 				for (const text of safeTexts) {

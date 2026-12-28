@@ -8,6 +8,7 @@ import path from "node:path";
 import fs from "node:fs";
 import os from "node:os";
 import { sha256Hex, yieldToEventLoop } from "../utils.js";
+import { PCE_HOME } from "../config.js";
 
 export const DEFAULT_LOCAL_MODEL = "Xenova/all-MiniLM-L6-v2";
 /** R11: code-trained local embedder, measured in README (not a default — see eval table). */
@@ -49,7 +50,7 @@ export interface EmbeddingBackend {
 function resolveModelCacheDir(): string {
 	const override = process.env.PCE_TRANSFORMERS_CACHE?.trim() || process.env.TRANSFORMERS_CACHE?.trim();
 	if (override) return path.resolve(override.replace(/^~/, os.homedir()));
-	return path.join(os.homedir(), ".pi-context-engine", "models");
+	return path.join(PCE_HOME, "models");
 }
 
 /** R10: shared with the reranker so every transformers.js load uses one models dir. */
